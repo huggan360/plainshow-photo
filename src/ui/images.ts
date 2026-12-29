@@ -1,7 +1,7 @@
 import LibRaw from 'libraw-wasm';
 import { decodeRaw, isRaw, rawPreview } from '../core/raw.ts';
 import type { Decoder, RawInfo } from '../core/raw.ts';
-import { isEdited } from '../core/recipe.ts';
+import { empty, isEdited } from '../core/recipe.ts';
 import type { Recipe } from '../core/recipe.ts';
 import { Renderer } from '../core/render.ts';
 import type { Bitmaps, Source } from '../core/render.ts';
@@ -33,11 +33,17 @@ export class Thumbnails {
             if (small) return small; // otherwise from the photo itself
             const bytes = await this.host.bytes(photo);
             const blob = isRaw(photo.name, photo.mime) ? await rawPreview(decoder, bytes) : new Blob([bytes as BlobPart], { type: photo.mime });
-            const image = blob && await createImageBitmap(blob, { resizeWidth: 480, resizeQuality: 'medium' });
+            const image = blob ? await createImageBitmap(blob, { resizeWidth: 480, resizeQuality: 'medium' }) : await this.develop(bytes);
             if (image && this.host.keepSmall) { const c = new OffscreenCanvas(image.width, image.height); c.getContext('2d')!.drawImage(image, 0, 0); void c.convertToBlob({ type: 'image/jpeg', quality: .84 }).then((file) => this.host.keepSmall!(photo, file)).catch(() => undefined); }
             return image;
         })().catch(() => null));
         return this.small.get(key)!;
+    }
+    /** A RAW file without a picture inside (many DNG files) is developed for its small copy. */
+    private async develop(bytes: Uint8Array) {
+        const { source } = await decodeRaw(decoder, bytes, true);
+        this.renderer ??= new Renderer(new OffscreenCanvas(1, 1)); this.renderer.load(source);
+        return createImageBitmap(this.renderer.pixels(empty(), { max: 480 }));
     }
     draw(photo: Photo, recipe: Recipe | null, bitmaps?: Bitmaps): Promise<string | null> {
         return this.queue(async () => {

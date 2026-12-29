@@ -73,6 +73,10 @@ test('the light is found where it is, and moods aim at it', () => {
     assert.equal(mood('golden', sun, false)['fx.relight'], undefined);
     for (const kind of ['golden', 'dream', 'night', 'film', 'mist', 'depth'] as const) set(empty(), mood(kind, sun, true)); // only settings that exist
 });
+test('a photo that is bright all over gets much less light added', () => {
+    const lit = (v: number) => mood('golden', picture((x, y) => (Math.hypot(x - 72, y - 12) < 7 ? 255 : v)), true)['fx.sun'] as number;
+    assert.ok(lit(215) < lit(90) * .5, [lit(215), lit(90)].join());
+});
 test('automatic focus takes what is near the middle, not the ground', () => {
     const w = 100, h = 100, data = new Uint8Array(w * h); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) data[y * w + x] = y > 80 ? 250 : Math.abs(x - 50) < 8 && y > 20 ? 180 : 20;
     assert.ok(Math.abs(autoFocus({ data, width: w, height: h }) - 180 / 255) < .01);

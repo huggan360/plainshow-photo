@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.1
+
+- RAW files without a picture inside, such as many DNG files, have a thumbnail.
+- One-click looks add less light to a photo that is already bright all over.
+
 ## v0.2.0
 
 - A new Effects tab (G). One click fits a whole look to the photo: golden hour, dream, city lights, old film, morning mist or depth blur. Everything can be changed afterwards: a light source you place on the picture with glow and rays, bloom, red film glow, stars and streaks, dream glow and light leaks, and one slider for all of it.

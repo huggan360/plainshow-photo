@@ -53,11 +53,11 @@ export type Mood = 'golden' | 'dream' | 'night' | 'film' | 'mist' | 'depth';
 export const DEEP: ReadonlySet<Mood> = new Set(['mist', 'depth']);
 /** One click: a set of effects fitted to this photo. `deep` is false where depth effects cannot be made. */
 export function mood(kind: Mood, image: Picture, deep: boolean): Settings {
-    const at = levels(image), sun = brightest(image), from = whole(clamp(at(.94) * 100 - 6, 35, 88)), dark = at(.5) < .3;
+    const at = levels(image), sun = brightest(image), from = whole(clamp(at(.94) * 100 - 6, 35, 94)), dark = at(.5) < .3;
     // A photo that is bright already needs less light added.
-    const k = clamp(1.25 - at(.75) * .75, .5, 1.1), n = (v: number) => whole(v * k), relight = (v: number): Settings => (deep ? { 'fx.relight': v } : {});
+    const k = clamp(1.25 - at(.75) * .75, .5, 1.1) * clamp(1.75 - at(.5) * 1.5, .3, 1), n = (v: number) => whole(v * k), relight = (v: number): Settings => (deep ? { 'fx.relight': v } : {});
     switch (kind) {
-        case 'golden': return { 'fx.sunPoint': sun, 'fx.sun': n(42), 'fx.sunSize': 55, 'fx.sunWarm': 70, 'fx.rays': n(45), 'fx.raysLength': 70, 'fx.bloom': n(30), 'fx.bloomFrom': from, 'fx.bloomSize': 65, 'fx.bloomWarm': 50, ...relight(30) };
+        case 'golden': return { 'fx.sunPoint': sun, 'fx.sun': n(42), 'fx.sunSize': 55, 'fx.sunWarm': 70, 'fx.rays': n(45), 'fx.raysLength': 70, 'fx.bloom': n(30), 'fx.bloomFrom': from, 'fx.bloomSize': 65, 'fx.bloomWarm': 50, ...relight(n(30)) };
         case 'dream': return { 'fx.dream': n(60), 'fx.dreamSize': 55, 'fx.bloom': n(28), 'fx.bloomFrom': from, 'fx.bloomSize': 70, 'fx.bloomWarm': 15 };
         case 'night': return { 'fx.bloom': dark ? 38 : n(30), 'fx.bloomFrom': Math.max(from, 72), 'fx.bloomSize': 18, 'fx.bloomWarm': 8, 'fx.stars': dark ? 38 : n(30), 'fx.starsPoints': 3, 'fx.starsLength': 35, 'fx.starsAngle': 15, 'fx.halation': dark ? 40 : n(25) };
         case 'film': return { 'fx.halation': n(45), 'fx.bloom': n(18), 'fx.bloomFrom': from, 'fx.bloomWarm': 30, 'fx.leak': n(42), 'fx.leakAngle': sun[0] < .5 ? 180 : 0, 'fx.leakHue': 18 };
