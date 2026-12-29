@@ -1,5 +1,5 @@
 import type { Preset } from './presets.ts';
-import type { MaskKind, Recipe } from '../core/recipe.ts';
+import type { AiKind, Recipe } from '../core/recipe.ts';
 
 export type Photo = { id: string; name: string; mime: string; /** Changes when the original changes. */ version: string };
 export type SaveState = 'saved' | 'queued';
@@ -36,6 +36,8 @@ export interface Host {
     watch?(ids: string[], arrived: (id: string, before: Recipe, after: Recipe) => void, waiting: (n: number, reached: boolean) => void): () => void;
     /** A small unedited copy for the filmstrip, where fetching whole files would be slow. */
     small?(photo: Photo): Promise<Blob>;
+    /** Keeps a small copy the page had to make itself, for the next time. */
+    keepSmall?(photo: Photo, file: Blob): Promise<void>;
     save(photo: Photo, file: Blob, as: SaveAs): Promise<void>;
     /** The person's own presets, the same for every photo here. */
     presets(): Promise<Preset[]>;
@@ -54,6 +56,6 @@ export interface Host {
     /** Photos are in Cloud, which keeps earlier versions of a file. */
     online?: boolean;
     close?(): void;
-    /** Finds a subject, sky and so on in the picture. Missing where no models can run. */
-    segment?(kind: MaskKind, image: ImageBitmap, point: [number, number] | null, progress: (part: number, text: string) => void, signal: AbortSignal): Promise<Omit<Bitmap, 'version'>>;
+    /** Finds a subject, sky and so on in the picture, or how far away everything is. Missing where no models can run. */
+    segment?(kind: AiKind, image: ImageBitmap, point: [number, number] | null, progress: (part: number, text: string) => void, signal: AbortSignal): Promise<Omit<Bitmap, 'version'>>;
 }

@@ -17,12 +17,12 @@ export function Slider({ label, value, min = -100, max = 100, step = 1, base = 0
     );
 }
 
-export function Section({ title, edited, open: start = false, onReset, children }: { title: string; edited?: boolean; open?: boolean; onReset?: () => void; children: ReactNode }) {
+export function Section({ title, edited, open: start = false, onReset, extra, children }: { title: string; edited?: boolean; open?: boolean; onReset?: () => void; /** Tools beside the reset. */ extra?: ReactNode; children: ReactNode }) {
     const [open, setOpen] = useState(start);
     return (
         <section className={`pe-section${open ? ' is-open' : ''}`}>
             <header><button type="button" aria-expanded={open} onClick={() => setOpen(!open)}><i className="bx bx-chevron-right" />{title}{edited && <span className="pe-dot" />}</button>
-                {edited && onReset && <button type="button" className="pe-tool" title={t('Reset')} aria-label={t('Reset {name}', { name: title })} onClick={onReset}><i className="bx bx-reset" /></button>}</header>
+                {extra}{edited && onReset && <button type="button" className="pe-tool" title={t('Reset')} aria-label={t('Reset {name}', { name: title })} onClick={onReset}><i className="bx bx-reset" /></button>}</header>
             {open && <div className="pe-section__body">{children}</div>}
         </section>
     );

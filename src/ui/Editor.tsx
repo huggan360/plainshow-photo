@@ -3,9 +3,11 @@ import type { MouseEvent, PointerEvent as Pointer, ReactNode } from 'react';
 import { exifOf, withExif } from '../core/exif.ts';
 import { isRaw } from '../core/raw.ts';
 import type { RawInfo } from '../core/raw.ts';
-import { COLORS, copy, DEFAULTS, empty, get, GROUPS, isAi, isEdited, merge, paste, pendingAi, same, set } from '../core/recipe.ts';
-import type { Clip, GroupId, Json, Mask, MaskKind, MaskPart, Recipe, Settings } from '../core/recipe.ts';
-import { MAX_MASKS, orientedSize, outputSize, Renderer, toSource } from '../core/render.ts';
+import { aiParts, COLORS, copy, DEFAULTS, DEPTH_MAP, empty, get, GROUPS, isAi, isEdited, merge, paste, pendingAi, same, set, withAi } from '../core/recipe.ts';
+import { autoFocus, autoLight, brightest, DEEP, mood } from '../core/auto.ts';
+import type { Mood } from '../core/auto.ts';
+import type { AiKind, Clip, GroupId, Json, Mask, MaskKind, MaskPart, Recipe, Settings } from '../core/recipe.ts';
+import { BLURS, fromSource, MAX_MASKS, orientedSize, outputSize, Renderer, toSource } from '../core/render.ts';
 import type { Spot } from '../core/render.ts';
 import { FilePanel, Grip, Menubar, SettingsDialog, Shortcuts, SyncState, usePref } from './Chrome.tsx';
 import type { Menu } from './Chrome.tsx';
@@ -18,13 +20,18 @@ import type { Preset } from './presets.ts';
 import { finished, open, packMask, paint, Thumbnails, unpackMask } from './images.ts';
 import type { Stroke } from './images.ts';
 
-type Tool = 'edit' | 'crop' | 'heal' | 'mask';
+type Tool = 'edit' | 'fx' | 'crop' | 'heal' | 'mask';
+/** Something placed on the picture with a click or a drag. */
+type Spotting = 'sun' | 'focus' | 'effects' | 'blur';
 type Job = { id: string; text: string; part: number; stop: () => void };
+const VIGNETTE = ['effects.vignette', 'effects.midpoint', 'effects.feather', 'effects.shape', 'effects.center'];
 const uid = () => crypto.randomUUID().slice(0, 13);
-const GROUP_NAMES: Record<GroupId, string> = { profile: 'Profile', whiteBalance: 'White balance', light: 'Light', presence: 'Presence', curve: 'Tone curve', mixer: 'Color mixer', grading: 'Color grading', detail: 'Detail', lens: 'Lens', effects: 'Effects', geometry: 'Crop and geometry', healing: 'Healing', aiMasks: 'AI masks (found again in each photo)', manualMasks: 'Brush and gradient masks' };
+const GROUP_NAMES: Record<GroupId, string> = { profile: 'Profile', whiteBalance: 'White balance', light: 'Light', presence: 'Presence', curve: 'Tone curve', mixer: 'Color mixer', grading: 'Color grading', detail: 'Detail', lens: 'Lens', effects: 'Vignettes and grain', fx: 'Automatic effects', geometry: 'Crop and geometry', healing: 'Healing', aiMasks: 'AI masks (found again in each photo)', manualMasks: 'Brush and gradient masks' };
 const MASKS: { kind: MaskKind; name: string; icon: string }[] = [
     { kind: 'subject', name: 'Subject', icon: 'bx-user' }, { kind: 'sky', name: 'Sky', icon: 'bx-cloud' }, { kind: 'background', name: 'Background', icon: 'bx-landscape' }, { kind: 'object', name: 'Object', icon: 'bx-pointer' },
     { kind: 'brush', name: 'Brush', icon: 'bx-brush' }, { kind: 'linear', name: 'Linear gradient', icon: 'bx-move-vertical' }, { kind: 'radial', name: 'Radial gradient', icon: 'bx-circle' }, { kind: 'color', name: 'Color range', icon: 'bx-palette' }, { kind: 'luminance', name: 'Luminance range', icon: 'bx-sun' }];
+const MOODS: { kind: Mood; name: string; icon: string }[] = [{ kind: 'golden', name: 'Golden hour', icon: 'bx-sun' }, { kind: 'dream', name: 'Dream', icon: 'bx-moon' }, { kind: 'night', name: 'City lights', icon: 'bx-star' }, { kind: 'film', name: 'Old film', icon: 'bx-camera-movie' }, { kind: 'mist', name: 'Morning mist', icon: 'bx-water' }, { kind: 'depth', name: 'Depth blur', icon: 'bx-target-lock' }];
+const BLUR_NAMES = { soft: 'Soft', lens: 'Lens', zoom: 'Zoom', spin: 'Spin', motion: 'Motion' }, WARM = 'linear-gradient(90deg,#5b8fe8,#c9c9c4,#f0a338)';
 const RATIOS: [string, number | null][] = [['Free', null], ['Original', 0], ['1:1', 1], ['4:5', 4 / 5], ['3:2', 3 / 2], ['16:9', 16 / 9]];
 const SWATCH: Record<string, string> = { red: '#e0483e', orange: '#e8873a', yellow: '#e3c53c', green: '#58ab52', aqua: '#45b7b0', blue: '#4a7fdc', purple: '#8a5fd6', magenta: '#d054a8' };
 /** Where each color sits on the wheel; the same places as in the shader. */
@@ -51,7 +58,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     const [photos, setPhotos] = useState<Photo[]>([]), [current, setCurrent] = useState<string | null>(null), [selected, setSelected] = useState<Set<string>>(new Set());
     const [recipe, setRecipe] = useState<Recipe>(empty), [ready, setReady] = useState(false), [error, setError] = useState(''), [info, setInfo] = useState<RawInfo | null>(null);
     const [tool, setTool] = useState<Tool>('edit'), [mask, setMask] = useState<string | null>(null), [overlay, setOverlay] = useState(true), [placing, setPlacing] = useState<{ kind: MaskKind; mode: MaskPart['mode']; mask: string | null } | null>(null);
-    const [brush, setBrush] = useState({ size: .12, soft: .6, erase: false }), [heal, setHeal] = useState({ r: .03, clone: false }), [ratio, setRatio] = useState<number | null>(null);
+    const [spotting, setSpotting] = useState<Spotting | null>(null), [brush, setBrush] = useState({ size: .12, soft: .6, erase: false }), [heal, setHeal] = useState({ r: .03, clone: false }), [ratio, setRatio] = useState<number | null>(null);
     const [before, setBefore] = useState(false), [zoom, setZoom] = useState(1), [pan, setPan] = useState([0, 0]), [box, setBox] = useState([800, 600]);
     const [histogram, setHistogram] = useState<ImageData | null>(null), [thumbs, setThumbs] = useState<Record<string, string>>({}), [edited, setEdited] = useState<Set<string>>(new Set());
     const [saved, setSaved] = useState<'saved' | 'saving' | 'queued'>('saved'), [jobs, setJobs] = useState<Job[]>([]), [note, setNote] = useState(''), [clip, setClip] = useState<Clip | null>(null), [hasClip, setHasClip] = useState(false);
@@ -82,14 +89,14 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
             let edit = await host.loadEdit(p) ?? empty(); const todo = host.segment ? pendingAi(edit, p.version) : []; if (!todo.length && !host.savePreview) { n++; continue; }
             r ??= new Renderer(new OffscreenCanvas(1, 1)); r.load((await open(await host.bytes(p), p, false, r.maxSize)).source); const found = new Map<string, Bitmap>(), [w, h] = r.size;
             for (const ai of todo) {
-                const part = edit.masks[ai.mask]?.parts.find((x) => x.id === ai.part); if (!part) continue;
-                const made = await host.segment!(ai.kind, await createImageBitmap(r.pixels(empty(), { max: 1536 })), (part.shape.point as [number, number]) ?? null, (v, text) => step(label + ', ' + text.toLowerCase(), v * .9), stop.signal);
+                const part = edit.masks[ai.mask]?.parts.find((x) => x.id === ai.part); if (!part && ai.kind !== 'depth') continue;
+                const made = await host.segment!(ai.kind, await createImageBitmap(r.pixels(empty(), { max: 1536 })), (part?.shape.point as [number, number]) ?? null, (v, text) => step(label + ', ' + text.toLowerCase(), v * .9), stop.signal);
                 found.set(ai.part, { ...made, version: p.version }); await host.saveMask(p, ai.part, await packMask(made));
             }
             if (todo.length) { // whatever changed meanwhile stays
-                edit = await host.loadEdit(p) ?? empty(); edit = { ...edit, masks: Object.fromEntries(Object.entries(edit.masks).map(([k, m]) => [k, { ...m, parts: m.parts.map((x) => (found.has(x.id) ? { ...x, computedFor: p.version } : x)) }])) }; await host.saveEdit(p, edit);
+                edit = withAi(await host.loadEdit(p) ?? empty(), new Set(found.keys()), p.version); await host.saveEdit(p, edit);
             }
-            for (const x of Object.values(edit.masks).flatMap((m) => m.parts)) if (isAi(x.kind) && x.computedFor === p.version && !found.has(x.id)) { const file = await host.loadMask(p, x.id).catch(() => null); if (file) found.set(x.id, { ...await unpackMask(file), version: p.version }); }
+            for (const x of aiParts(edit)) if (x.computedFor === p.version && !found.has(x.part)) { const file = await host.loadMask(p, x.part).catch(() => null); if (file) found.set(x.part, { ...await unpackMask(file), version: p.version }); }
             const parts = (x: MaskPart): Bitmap | null => (x.kind === 'brush' ? { ...paint((x.shape.strokes ?? []) as unknown as Stroke[], w / h), version: x.id } : found.get(x.id) ?? null);
             if (host.savePreview) await host.savePreview(p, ...await finished(r, edit, parts));
             const url = await strip.draw(p, edit, parts); if (url) setThumbs((m) => ({ ...m, [p.id]: url })); n++;
@@ -133,16 +140,17 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     // Only when the editor goes away: signing in to Cloud also changes the host, with a photo still open.
     useEffect(() => () => { loading.current++; renderer.current?.dispose(); renderer.current = null; }, []);
     useEffect(() => {
-        if (!photo) return; const turn = ++loading.current; setReady(false); setError(''); setMask(null); setPlacing(null); setZoom(1); setPan([0, 0]); arrivals.current = []; openReady.current = false;
+        if (!photo) return; const turn = ++loading.current; setReady(false); setError(''); setMask(null); setPlacing(null); setSpotting(null); setZoom(1); setPan([0, 0]); arrivals.current = []; openReady.current = false;
         (async () => {
             renderer.current ??= new Renderer(canvas.current!);
             const [bytes, stored] = await Promise.all([host.bytes(photo), host.loadEdit(photo)]); if (turn !== loading.current) return;
             if (turn !== loading.current || !renderer.current) return; const { source, info } = await open(bytes, photo, false, renderer.current.maxSize); if (turn !== loading.current) return;
             const r = stored ?? empty();
-            await Promise.all(Object.values(r.masks).flatMap((m) => m.parts).filter((p) => isAi(p.kind) && p.computedFor === photo.version && !bitmaps.current.has(p.id)).map(async (p) => { const file = await host.loadMask(photo, p.id).catch(() => null); if (file) bitmaps.current.set(p.id, { ...await unpackMask(file), version: photo.version }); }));
+            bitmaps.current.delete(DEPTH_MAP); await fetchAi(photo, r, () => turn === loading.current);
             if (turn !== loading.current) return; renderer.current.load(source); history.current = { list: [r], at: 0 }; live.current = r; setRecipe(r); setInfo(info); setReady(true); setSaved('saved'); openReady.current = true; take();
         })().catch((e) => { if (turn === loading.current) oops(e); });
     }, [photo?.id, photo?.version]);
+    const fetchAi = (p: Photo, r: Recipe, wanted: () => boolean) => Promise.all(aiParts(r).filter((x) => x.computedFor === p.version && !bitmaps.current.has(x.part)).map(async (x) => { const file = await host.loadMask(p, x.part).catch(() => null), made = file && { ...await unpackMask(file), version: p.version }; if (made && wanted()) bitmaps.current.set(x.part, made); }));
     const choose = async (id: string) => { const left = photo; clearTimeout(looks.current); const unfinished = host.savePreview && left && history.current.at > 0; await flush(true); setCurrent(id); if (unfinished) setTimeout(() => void finish([left!]), 1200); };
 
     // ---- edits from other devices show up while you look, and join what you are doing
@@ -158,7 +166,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
         setEdited((s) => { const next = new Set(s); if (isEdited(after)) next.add(id); else next.delete(id); return next; });
         const p = photos.find((x) => x.id === id); if (!p) return; void strip.draw(p, after, shapes).then((url) => { if (url) setThumbs((all) => ({ ...all, [id]: url })); });
         if (id !== openId.current) return;
-        void Promise.all(Object.values(after.masks).flatMap((m) => m.parts).filter((x) => isAi(x.kind) && x.computedFor === p.version && !bitmaps.current.has(x.id)).map(async (x) => { const file = await host.loadMask(p, x.id).catch(() => null); if (file) bitmaps.current.set(x.id, { ...await unpackMask(file), version: p.version }); }))
+        void fetchAi(p, after, () => id === openId.current)
             .then(() => { if (id === openId.current) { setSavedAt(Date.now()); arrivals.current.push([before, after]); if (!drag.current && openReady.current) take(); } });
     }, (n, there) => { setReached(there); setSaved((now) => { if (now === 'queued' && !n) setSavedAt(Date.now()); return now === 'saving' ? now : n ? 'queued' : 'saved'; }); }); }, [host, ids]);
 
@@ -179,7 +187,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     useEffect(() => { if (!ready) return; const wait = setTimeout(() => { try { setHistogram(renderer.current!.pixels(live.current, { max: 256, bitmaps: shapes })); } catch { /* the photo changed */ } }, 120); return () => clearTimeout(wait); }, [ready, recipe]);
 
     // ---- AI masks: found per photo, remembered by the version they were found in
-    const segment = useCallback(async (part: MaskPart, maskId: string) => {
+    const segment = useCallback(async (part: { id: string; kind: AiKind; shape: Settings }, maskId: string) => {
         if (!host.segment || !photo || !renderer.current) return;
         const stop = new AbortController(), id = part.id, turn = loading.current, step = (p: number, text: string) => setJobs((all) => all.map((j) => (j.id === id ? { ...j, part: p, text } : j)));
         setJobs((all) => [...all.filter((j) => j.id !== id), { id, text: t('Preparing'), part: 0, stop: () => stop.abort() }]);
@@ -189,6 +197,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
             bitmaps.current.set(id, { ...found, version: photo.version });
             // Stored before the edit says it is there.
             await host.saveMask(photo, id, await packMask(found)); if (turn !== loading.current) return;
+            if (part.kind === 'depth') { const h = history.current, next = withAi(live.current, new Set([DEPTH_MAP]), photo.version); change(next, false); h.list[h.at] = next; return; } // not a step to undo
             const m = live.current.masks[maskId]; if (m) change({ ...live.current, masks: { ...live.current.masks, [maskId]: { ...m, parts: m.parts.map((p) => (p.id === id ? { ...p, computedFor: photo.version } : p)) } } });
         } catch (e) { if (!stop.signal.aborted) oops(e); } finally { setJobs((all) => all.filter((j) => j.id !== id)); }
     }, [host, photo, change, oops]);
@@ -196,7 +205,10 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     useEffect(() => {
         if (!ready || !host.segment || !photo) return;
         for (const m of Object.values(recipe.masks)) for (const p of m.parts) { const key = p.id + photo.id + photo.version; if (isAi(p.kind) && (p.computedFor !== photo.version || !bitmaps.current.has(p.id)) && !asked.current.has(key)) { asked.current.add(key); void segment(p, m.id); } }
-    }, [ready, recipe.masks, photo, segment]);
+        const depth = aiParts(recipe).find((x) => x.kind === 'depth'), key = DEPTH_MAP + photo.id + photo.version;
+        if (depth && depth.computedFor !== photo.version && bitmaps.current.has(DEPTH_MAP)) { const next = withAi(live.current, new Set([DEPTH_MAP]), photo.version); change(next, false); history.current.list[history.current.at] = next; }
+        else if (depth && !bitmaps.current.has(DEPTH_MAP) && !asked.current.has(key)) { asked.current.add(key); void segment({ id: DEPTH_MAP, kind: 'depth', shape: {} }, ''); }
+    }, [ready, recipe, photo, segment]);
 
     // ---- masks
     const list = Object.values(recipe.masks).sort((a, b) => a.order - b.order), active = mask ? recipe.masks[mask] : undefined;
@@ -216,10 +228,17 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     const at = (e: { clientX: number; clientY: number }): [number, number] => { const r = canvas.current!.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; };
     const source = (p: [number, number]) => toSource(uncropped ? set(live.current, { 'geometry.crop': [0, 0, 1, 1] }) : live.current, size[0], size[1], ...p);
     const setShape = (d: { id: string; part: string }, shape: Settings, done: boolean) => { const m = live.current.masks[d.id]; if (m) putMask({ ...m, parts: m.parts.map((p) => (p.id === d.part ? { ...p, shape } : p)) }, done); };
+    const spot = (what: Spotting, p: [number, number], done: boolean) => {
+        const inside = p.map((n) => Math.round(Math.min(1, Math.max(0, n)) * 1000) / 1000), s = source(p).map((n) => Math.round(Math.min(1.2, Math.max(-.2, n)) * 1000) / 1000);
+        if (what === 'sun') put({ 'fx.sunPoint': s }, done);
+        else if (what === 'focus') { const map = bitmaps.current.get(DEPTH_MAP); if (!map) return; const at = (n: number, size: number) => Math.min(size - 1, Math.max(0, Math.floor(n * size))); put({ 'fx.focus': Math.round(map.data[at(s[1], map.height) * map.width + at(s[0], map.width)] / 2.55) }, done); }
+        else put({ [what + '.center']: inside }, done);
+    };
     const down = (e: Pointer<HTMLElement>) => {
         if (!ready || e.button > 1) return; const p = at(e), s = source(p); e.currentTarget.setPointerCapture(e.pointerId);
+        if (spotting && e.button === 0) { drag.current = { from: p, id: spotting, part: '', start: [], grip: 'spot' }; spot(spotting, p, false); return; }
         const painting = tool === 'mask' && !placing && active?.parts.at(-1)?.kind === 'brush';
-        if (e.button === 1 || (tool === 'edit') || (tool === 'mask' && !placing && !painting)) { drag.current = { from: [e.clientX, e.clientY], id: '', part: '', start: [...pan], grip: 'pan' }; return; }
+        if (e.button === 1 || (tool === 'edit' || tool === 'fx') || (tool === 'mask' && !placing && !painting)) { drag.current = { from: [e.clientX, e.clientY], id: '', part: '', start: [...pan], grip: 'pan' }; return; }
         if (tool === 'heal') { const spots = get(live.current, 'heal.spots') as unknown as Spot[], x = s[0] + heal.r * 2.6 * size[1] / size[0]; put({ 'heal.spots': [...spots, { x: s[0], y: s[1], sx: x < .97 ? x : s[0] * 2 - x, sy: s[1], r: heal.r, feather: .5, clone: heal.clone }] as unknown as Json }); return; }
         if (tool !== 'mask') return;
         if (painting || placing?.kind === 'brush') {
@@ -234,12 +253,13 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
         const p = at(e); setCursor(p); const d = drag.current; if (!d) return;
         if (d.grip === 'pan') { setPan([d.start[0] + e.clientX - d.from[0], d.start[1] + e.clientY - d.from[1]]); return; }
         if (d.grip.startsWith('crop')) { moveCrop(d, p); return; }
+        if (d.grip === 'spot') { spot(d.id as Spotting, p, false); return; }
         const s = source(p), shape = live.current.masks[d.id]?.parts.find((q) => q.id === d.part)?.shape; if (!shape) return;
         if (d.grip === 'linear') setShape(d, { ...shape, x1: s[0], y1: s[1] }, false);
         if (d.grip === 'radial') setShape(d, { ...shape, rx: Math.max(.01, Math.abs(s[0] - d.from[0]) * size[0] / size[1]), ry: Math.max(.01, Math.abs(s[1] - d.from[1])) }, false);
         if (d.grip === 'brush') { const all = shape.strokes as unknown as Stroke[], last = all[all.length - 1], q = last.points[last.points.length - 1]; if (Math.hypot(q[0] - s[0], q[1] - s[1]) > last.size * .08) setShape(d, { strokes: [...all.slice(0, -1), { ...last, points: [...last.points, s] }] as unknown as Json }, false); }
     };
-    const up = () => { const d = drag.current; drag.current = null; if (d && d.grip !== 'pan') change(live.current, true); take(); };
+    const up = () => { const d = drag.current; drag.current = null; if (d?.grip === 'spot') setSpotting(null); if (d && d.grip !== 'pan') change(live.current, true); take(); };
     // Two fingers zoom and move the picture; whatever the first one had started is taken back.
     const fingers = useRef(new Map<number, [number, number]>()), pinch = useRef<{ apart: number; mid: [number, number]; zoom: number; pan: number[] } | null>(null);
     const hand = () => { const [a, b] = [...fingers.current.values()]; return { apart: Math.max(20, Math.hypot(a[0] - b[0], a[1] - b[1])), mid: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] as [number, number] }; };
@@ -282,6 +302,17 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
         void finish(touchedNow);
     };
     const copied = useRef<string | null>(null);
+    /** Light that suits each chosen photo, worked out from the photo itself. */
+    const lightUp = async () => {
+        const others = targets.filter((p) => p.id !== photo?.id); if (openReady.current) { put(autoLight((s) => bare0(set(live.current, s)))); if (!others.length) say(t('Light set automatically.')); }
+        if (!others.length) return; const id = uid(), stop = { now: false }; let r: Renderer | null = null, n = 0;
+        try { for (const p of others) {
+            if (stop.now) break; setJobs((j) => [...j.filter((x) => x.id !== id), { id, part: n / others.length, text: t('Setting the light, {n} of {all}', { n: n + 1, all: others.length }), stop: () => { stop.now = true; } }]);
+            r ??= new Renderer(new OffscreenCanvas(1, 1)); r.load((await open(await host.bytes(p), p, false, r.maxSize)).source); const edit = await host.loadEdit(p) ?? empty(), by = r, next = set(edit, autoLight((s) => bare0(set(edit, s), by, () => null)));
+            await host.saveEdit(p, next); setEdited((s) => { const e = new Set(s); if (isEdited(next)) e.add(p.id); else e.delete(p.id); return e; }); const url = await strip.draw(p, next); if (url) setThumbs((m) => ({ ...m, [p.id]: url })); n++;
+        } say(t('Light set in {n} photos.', { n: n + 1 })); } catch (e) { oops(e); } finally { r?.dispose(); setJobs((j) => j.filter((x) => x.id !== id)); }
+        void finish(others.slice(0, n));
+    };
     const pasteNow = () => { if (!clip) { say(t('Copy edits from a photo first.')); return; } if (targets.length > 1) targets = targets.filter((p) => p.id !== copied.current); void apply((r) => paste(r, clip, uid), 'Edits pasted to {n} photos.'); };
 
     // ---- presets: a copied set of edits with a name
@@ -312,7 +343,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
         if (dialog || (e.target instanceof HTMLInputElement && e.target.type !== 'range') || e.target instanceof HTMLSelectElement) return; const k = e.key.toLowerCase(), ctrl = e.ctrlKey || e.metaKey;
         const go = (by: number) => { const i = photos.findIndex((p) => p.id === current) + by; if (photos[i]) { setSelected(new Set([photos[i].id])); void choose(photos[i].id); } };
         const act: (() => void) | undefined = ctrl ? { o: host.open && (() => void openMore()), ',': () => setDialog('settings'), c: () => setDialog('copy'), v: pasteNow, z: () => step(e.shiftKey ? 1 : -1), y: () => step(1), a: () => setSelected(new Set(photos.map((p) => p.id))), s: () => setDialog('save'), e: () => setDialog('save') }[k]
-            : { arrowright: () => go(1), arrowleft: () => go(-1), r: () => use(tool === 'crop' ? 'edit' : 'crop'), q: () => use('heal'), w: () => use('mask'), e: () => use('edit'), v: () => (only ? use('edit') : lookOnly()), f: fullScreen, o: () => setOverlay(!overlay), '\\': () => setBefore(!before), z: actual, '[': () => setBrush({ ...brush, size: Math.max(.01, brush.size * .85) }), ']': () => setBrush({ ...brush, size: Math.min(.6, brush.size * 1.18) }), escape: () => { if (full) fullScreen(); else if (placing) setPlacing(null); else setTool('edit'); }, delete: () => { if (tool === 'mask' && mask) dropMask(mask); } }[k];
+            : { arrowright: () => go(1), arrowleft: () => go(-1), r: () => use(tool === 'crop' ? 'edit' : 'crop'), q: () => use('heal'), w: () => use('mask'), e: () => use('edit'), v: () => (only ? use('edit') : lookOnly()), f: fullScreen, o: () => setOverlay(!overlay), '\\': () => setBefore(!before), z: actual, '[': () => setBrush({ ...brush, size: Math.max(.01, brush.size * .85) }), ']': () => setBrush({ ...brush, size: Math.min(.6, brush.size * 1.18) }), g: () => use('fx'), escape: () => { if (full) fullScreen(); else if (placing) setPlacing(null); else if (spotting) setSpotting(null); else setTool('edit'); }, delete: () => { if (tool === 'mask' && mask) dropMask(mask); } }[k];
         if (act) { e.preventDefault(); setMenu(null); act(); }
     };
     useEffect(() => { const f = (e: KeyboardEvent) => keys.current?.(e); addEventListener('keydown', f); return () => removeEventListener('keydown', f); }, []);
@@ -322,7 +353,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
         setSelected(new Set([p.id])); if (p.id !== current) void choose(p.id);
     };
 
-    const use = (next: Tool) => { setOnly(false); setPanel(true); setTool(next); }, lookOnly = () => { setOnly(true); setQuiet(true); setTool('edit'); setPlacing(null); };
+    const use = (next: Tool) => { setSpotting(null); setOnly(false); setPanel(true); setTool(next); }, lookOnly = () => { setOnly(true); setQuiet(true); setTool('edit'); setPlacing(null); setSpotting(null); };
     const fullScreen = () => void (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(oops);
     const actual = () => { setZoom(zoom === 1 ? 1 / fit : 1); setPan([0, 0]); }, near = (by: number) => { const p = photos[photos.findIndex((x) => x.id === current) + by]; if (p) { setSelected(new Set([p.id])); void choose(p.id); } }, index = photos.findIndex((p) => p.id === current);
     const openMore = (folder = false) => flush(true).then(() => host.open!(folder)).then(() => host.photos()).then((all) => { setPhotos(all); const next = all.find((p) => !photos.some((q) => q.id === p.id)); if (next) { setSelected(new Set([next.id])); void choose(next.id); } }).catch(oops);
@@ -342,12 +373,12 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     };
     const sections = (x: Scope) => {
         const L = (key: string, label: string, more: Partial<Parameters<typeof Slider>[0]> = {}) => <Slider key={key} label={t(label)} value={x.get(key) as number} base={x.mask && !/^(curve|mixer|grade)\./.test(key) ? 0 : DEFAULTS[key] as number ?? 0} {...more} onChange={(v, done) => x.put({ [key]: v }, done)} />;
-        const part = (name: string, keys: string[], body: ReactNode, open = false) => <Section key={name} title={t(name)} open={open} edited={x.touched(...keys)} onReset={x.reset(...keys)}>{body}</Section>;
+        const part = (name: string, keys: string[], body: ReactNode, open = false, extra?: ReactNode) => <Section key={name} title={t(name)} open={open} extra={extra} edited={x.touched(...keys)} onReset={x.reset(...keys)}>{body}</Section>;
         const light = ['light.exposure', 'light.contrast', 'light.highlights', 'light.shadows', 'light.whites', 'light.blacks'], both = x.mask ? {} : { min: 0 };
         const colors = x.mask ? ['wb.temp', 'wb.tint', 'presence.vibrance', 'presence.saturation', 'hue', 'tintHue', 'tintSat'] : ['wb.', 'profile', 'presence.vib', 'presence.sat'];
         const detail = x.mask ? ['detail.sharpen', 'detail.noise', 'detail.colorNoise', 'lens.defringe'] : ['detail.'];
         return <>
-            {part('Light', light, <>{L('light.exposure', 'Exposure', { min: x.mask ? -4 : -5, max: x.mask ? 4 : 5, step: .05 })}{L('light.contrast', 'Contrast')}{L('light.highlights', 'Highlights')}{L('light.shadows', 'Shadows')}{L('light.whites', 'Whites')}{L('light.blacks', 'Blacks')}</>, true)}
+            {part('Light', light, <>{L('light.exposure', 'Exposure', { min: x.mask ? -4 : -5, max: x.mask ? 4 : 5, step: .05 })}{L('light.contrast', 'Contrast')}{L('light.highlights', 'Highlights')}{L('light.shadows', 'Shadows')}{L('light.whites', 'Whites')}{L('light.blacks', 'Blacks')}</>, true, !x.mask && T('bxs-magic-wand', 'Automatic light', () => void lightUp()))}
             {part('Color', colors, <>{!x.mask && <div className="pe-tabs">{['color', 'mono'].map((p) => <button type="button" key={p} aria-pressed={x.get('profile') === p} onClick={() => x.put({ profile: p })}>{p === 'color' ? t('Color') : t('Black and white')}</button>)}</div>}
                 {L('wb.temp', 'Temperature', { track: 'linear-gradient(90deg,#4a7fdc,#8a8a86,#e3b53c)' })}{L('wb.tint', 'Tint', { track: 'linear-gradient(90deg,#58ab52,#8a8a86,#d054a8)' })}{x.mask && L('hue', 'Hue', { track: RAINBOW })}{L('presence.vibrance', 'Vibrance', { track: VIVID })}{L('presence.saturation', 'Saturation', { track: VIVID })}
                 {x.mask && <><p className="pe-sub">{t('Color over the mask')}</p>{L('tintHue', 'Color', { min: 0, max: 360, track: WHEEL })}{L('tintSat', 'Strength', { min: 0, track: `linear-gradient(90deg,#8a8a86,hsl(${x.get('tintHue') as number} 75% 52%))` })}</>}</>, true)}
@@ -358,6 +389,15 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
             {part('Detail', detail, <>{L('detail.sharpen', 'Sharpening', x.mask ? {} : { min: 0, max: 150 })}{!x.mask && <>{L('detail.radius', 'Radius', { min: .5, max: 3, step: .1 })}{L('detail.masking', 'Masking', { min: 0 })}</>}{L('detail.noise', 'Noise reduction', both)}{L('detail.colorNoise', 'Color noise', both)}{x.mask && L('lens.defringe', 'Defringe')}</>)}
         </>;
     };
+    // ---- the Effects tab
+    const deep = !!host.segment || bitmaps.current.has(DEPTH_MAP), fxDepth = pendingAi(recipe, photo?.version ?? '').some((x) => x.kind === 'depth'), depthMap = bitmaps.current.get(DEPTH_MAP);
+    const focus = get(recipe, 'fx.focus') as number, focusNow = focus >= 0 ? focus : depthMap ? Math.round(autoFocus(depthMap) * 100) : 80;
+    /** The whole frame, developed but without effects, small: what the automatic ones look at. */
+    const bare0 = (r: Recipe = live.current, by = renderer.current!, parts: typeof shapes = shapes) => by.pixels({ ...r, settings: Object.fromEntries(Object.entries(r.settings).filter(([k]) => !/^(geometry|effects|blur|fx)\./.test(k))) }, { max: 320, bitmaps: parts });
+    const useMood = (kind: Mood) => { const clean = Object.fromEntries(Object.keys(DEFAULTS).filter((k) => k.startsWith('fx.') && k !== 'fx.depth').map((k) => [k, DEFAULTS[k]])); put({ ...clean, ...mood(kind, bare0(), deep) }); };
+    const place = (what: Spotting, name: string) => <button type="button" className="ps-btn ps-btn--sm" aria-pressed={spotting === what} onClick={() => setSpotting(spotting === what ? null : what)}><i className="bx bx-target-lock" />{t(name)}</button>;
+    const ends = (what: 'effects' | 'blur') => <>{S(what + '.shape', 'Shape')}<div className="pe-ends"><span>{t('Square')}</span><span>{t('Round')}</span></div><div className="pe-row">{place(what, 'Place the middle')}<button type="button" className="ps-btn ps-btn--ghost ps-btn--sm" disabled={same(get(recipe, what + '.center'), [.5, .5])} onClick={() => put({ [what + '.center']: [.5, .5] })}>{t('Center')}</button></div></>;
+    const lamp = tool === 'fx' && ready && !before && ['fx.sun', 'fx.rays', 'fx.relight'].some((k) => (get(recipe, k) as number) > 0) ? fromSource(recipe, size[0], size[1], ...get(recipe, 'fx.sunPoint') as [number, number]) : null;
     const kindOf = (kind?: MaskKind) => MASKS.find((k) => k.kind === kind), copyMask = (m: Mask, invert: boolean) => {
         if (list.length >= MAX_MASKS) { say(t('A photo can have up to {n} masks.', { n: MAX_MASKS })); return; }
         const id = uid(), parts = m.parts.map((p) => { const next = { ...p, id: uid() }, found = bitmaps.current.get(p.id); if (found && isAi(p.kind) && photo) { bitmaps.current.set(next.id, found); void packMask(found).then((file) => host.saveMask(photo, next.id, file)).catch(oops); } return next; });
@@ -375,7 +415,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
         { name: 'Edit', items: [{ icon: 'bx-undo', name: 'Undo', key: 'Ctrl Z', off: history.current.at === 0, act: () => step(-1) }, { icon: 'bx-redo', name: 'Redo', key: 'Ctrl Y', off: history.current.at >= history.current.list.length - 1, act: () => step(1) }, '-',
             { icon: 'bx-copy', name: 'Copy edits', key: 'Ctrl C', off: none, act: () => setDialog('copy') }, { icon: 'bx-paste', name: 'Paste edits', key: 'Ctrl V', off: !hasClip, act: pasteNow }, { icon: 'bx-bookmark-plus', name: 'Save as preset', off: !isEdited(recipe), act: () => setDialog('preset') }, { icon: 'bx-reset', name: 'Reset edits', off: none, act: () => setDialog('reset') }, '-',
             { icon: 'bx-select-multiple', name: 'Select all', key: 'Ctrl A', off: !photos.length, act: () => setSelected(new Set(photos.map((p) => p.id))) }] },
-        { name: 'Photo', items: [{ icon: 'bx-slider', name: 'Light and color', key: 'E', off: none, act: () => use('edit') }, { icon: 'bx-crop', name: 'Crop', key: 'R', off: none, act: () => use('crop') }, { icon: 'bx-band-aid', name: 'Healing', key: 'Q', off: none, act: () => use('heal') }, { icon: 'bx-shape-circle', name: 'Masking', key: 'W', off: none, act: () => use('mask') }, '-',
+        { name: 'Photo', items: [{ icon: 'bx-slider', name: 'Light and color', key: 'E', off: none, act: () => use('edit') }, { icon: 'bxs-magic-wand', name: 'Effects', key: 'G', off: none, act: () => use('fx') }, { icon: 'bx-crop', name: 'Crop', key: 'R', off: none, act: () => use('crop') }, { icon: 'bx-band-aid', name: 'Healing', key: 'Q', off: none, act: () => use('heal') }, { icon: 'bx-shape-circle', name: 'Masking', key: 'W', off: none, act: () => use('mask') }, '-',
             { icon: 'bx-rotate-left', name: 'Turn left', off: none, act: () => turn(-1) }, { icon: 'bx-rotate-right', name: 'Turn right', off: none, act: () => turn(1) }, '-', { icon: 'bx-chevron-left', name: 'Previous photo', off: index < 1, act: () => near(-1) }, { icon: 'bx-chevron-right', name: 'Next photo', off: index < 0 || index >= photos.length - 1, act: () => near(1) }] },
         { name: 'View', items: [{ icon: 'bx-columns', name: 'Before and after', key: '\\', off: none, on: before, act: () => setBefore(!before) }, { icon: 'bx-search', name: 'Actual size', key: 'Z', off: none, on: zoom > 1, act: actual }, { icon: 'bx-image', name: 'Only the picture', key: 'V', off: none, on: only, act: () => (only ? use('edit') : lookOnly()) }, { icon: 'bx-fullscreen', name: 'Full screen', key: 'F', on: full, act: fullScreen }, '-',
             ...(host.files ? [{ icon: 'bx-sidebar', name: 'File panel', on: !!folded, act: () => { if (folded) setSide(''); else showSide(host.online ? 'cloud' : 'local'); } }] : []), { icon: 'bx-dock-right', name: 'Edit panel', on: panel && !only, act: () => { if (only) use('edit'); else setPanel(!panel); } }, { icon: 'bx-dock-bottom', name: 'Filmstrip', on: filmstrip, act: () => setFilmstrip(!filmstrip) }] },
@@ -395,16 +435,17 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
                 {host.files && !(only && full) && <><nav className="pe-rail pe-rail--left" aria-label={t('File panel')}>{T('bx-folder', 'Folders on this computer', () => showSide('local'), folded === 'local')}{T('bx-cloud', 'Folders in Cloud', () => showSide('cloud'), folded === 'cloud')}</nav>
                     {folded && <><aside className="pe-files" aria-label={t('File panel')}><header><strong>{folded === 'local' ? t('This computer') : 'Cloud'}</strong>{folded === 'local' ? T('bx-folder-plus', 'Open folder', () => void openMore(true)) : host.cloud && T('bx-grid-alt', 'Photos in Cloud', () => void flush(true).then(() => host.cloud!()))}{T('bx-chevron-left', 'Hide', () => setSide(''))}</header><div className="pe-files__scroll"><FilePanel key={folded} files={host.files} place={folded} current={(folded === 'cloud') === !!host.online ? current : null} turn={ids} beside={photos.length > 0 && (folded === 'cloud') === !!host.online} onError={oops} /></div></aside><Grip side="left" width={sideWidth} usual={250} onWidth={setSideWidth} /></>}</>}
                 <main className="pe-stage" ref={stage} onPointerDownCapture={pinchDown} onPointerMoveCapture={pinchMove} onPointerUpCapture={pinchUp} onPointerCancelCapture={pinchUp} onWheel={(e) => { if (!ready) return; const next = Math.min(12, Math.max(1, zoom * Math.exp(-e.deltaY / 500))); setZoom(next); if (next === 1) setPan([0, 0]); }}>
-                    <div className={`pe-picture pe-picture--${placing || tool !== 'edit' ? tool : 'edit'}`} style={{ width: cw, height: ch, transform: `translate(${pan[0]}px, ${pan[1]}px)`, visibility: ready ? 'visible' : 'hidden' }} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onPointerLeave={() => setCursor(null)} onDoubleClick={() => { if (tool === 'edit') { setZoom(zoom === 1 ? Math.max(2, 1 / fit) : 1); setPan([0, 0]); } }}>
+                    <div className={`pe-picture pe-picture--${placing || tool !== 'edit' ? tool : 'edit'}`} style={{ width: cw, height: ch, transform: `translate(${pan[0]}px, ${pan[1]}px)`, visibility: ready ? 'visible' : 'hidden' }} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onPointerLeave={() => setCursor(null)} onDoubleClick={() => { if ((tool === 'edit' || tool === 'fx') && !spotting) { setZoom(zoom === 1 ? Math.max(2, 1 / fit) : 1); setPan([0, 0]); } }}>
                         <canvas ref={canvas} />
                         {uncropped && <div className="pe-crop" style={{ left: `${crop[0] * 100}%`, top: `${crop[1] * 100}%`, width: `${crop[2] * 100}%`, height: `${crop[3] * 100}%` }}>{['move', 'nw', 'ne', 'sw', 'se', 'n', 's', 'w', 'e'].map((g) => <i key={g} className={`pe-crop__${g}`} onPointerDown={(e) => { e.stopPropagation(); e.currentTarget.parentElement!.parentElement!.setPointerCapture(e.pointerId); drag.current = { from: at(e), id: '', part: '', start: crop, grip: 'crop-' + g }; }} />)}</div>}
+                        {lamp && lamp.every((n) => n > -.02 && n < 1.02) && <button type="button" className="pe-lamp" aria-label={t('Drag the light')} title={t('Drag the light')} style={{ left: `${lamp[0] * 100}%`, top: `${lamp[1] * 100}%` }} onPointerDown={(e) => { e.stopPropagation(); e.currentTarget.parentElement!.setPointerCapture(e.pointerId); drag.current = { from: at(e), id: 'sun', part: '', start: [], grip: 'spot' }; }} />}
                         {cursor && ready && ((tool === 'mask' && (placing?.kind === 'brush' || (!placing && active?.parts.at(-1)?.kind === 'brush'))) || tool === 'heal') && (() => { const d = (tool === 'heal' ? heal.r * 2 : brush.size) * size[1] * scale; return <span className="pe-brush" style={{ left: `${cursor[0] * 100}%`, top: `${cursor[1] * 100}%`, width: d, height: d }} />; })()}
                     </div>
                     {!ready && !error && photo && <div className="pe-loading"><span className="ps-loader" /><span>{raw ? t('Developing RAW') : t('Opening')}</span></div>}
                     {!photo && !error && <div className="pe-start"><i className="bx bx-images" /><h1>{t('Open a photo')}</h1>{host.open ? <><p>{t('Choose a photo or a folder, or drop them here.')}</p><div className="pe-start__acts"><button type="button" className="ps-btn ps-btn--primary" onClick={() => void openMore()}><i className="bx bx-image-add" />{t('Open photos')}</button><button type="button" className="ps-btn" onClick={() => void openMore(true)}><i className="bx bx-folder-open" />{t('Open folder')}</button>{host.cloud && <button type="button" className="ps-btn" onClick={host.cloud}><i className="bx bx-cloud" />{t('Photos in Cloud')}</button>}</div>{host.asViewer && <button type="button" className="ps-btn ps-btn--ghost ps-btn--sm" onClick={() => void viewer()}>{t('Use as picture viewer')}</button>}</> : <p>{t('Open a photo to start.')}</p>}</div>}
                     {only && photo && <div className="pe-look" onPointerDown={(e) => e.stopPropagation()}>{T('bx-chevron-left', 'Previous photo', () => near(-1), false, index < 1)}<span>{index + 1} / {photos.length}</span>{T('bx-chevron-right', 'Next photo', () => near(1), false, index >= photos.length - 1)}<span className="pe-sep" />{T('bx-zoom-out', 'Zoom out', () => { const n = Math.max(1, zoom / 1.4); setZoom(n); if (n === 1) setPan([0, 0]); }, false, zoom <= 1)}{T('bx-zoom-in', 'Zoom in', () => setZoom(Math.min(12, zoom * 1.4)))}<span className="pe-sep" />{T(full ? 'bx-exit-fullscreen' : 'bx-fullscreen', 'Full screen', fullScreen, full)}</div>}
                     {error && <div className="pe-error" role="alert"><i className="bx bx-error-circle" /><span>{error}</span><button type="button" className="pe-tool" aria-label={t('Close')} onClick={() => setError('')}><i className="bx bx-x" /></button></div>}
-                    {placing && <div className="pe-hint">{t({ brush: 'Paint over the area.', linear: 'Drag across the photo.', radial: 'Drag out from the middle.', color: 'Click a color in the photo.', object: 'Click the object.' }[placing.kind as string] ?? '')}</div>}{before && <div className="pe-hint">{t('Before')}</div>}
+                    {placing && <div className="pe-hint">{t({ brush: 'Paint over the area.', linear: 'Drag across the photo.', radial: 'Drag out from the middle.', color: 'Click a color in the photo.', object: 'Click the object.' }[placing.kind as string] ?? '')}</div>}{spotting && <div className="pe-hint">{t({ sun: 'Click or drag where the light comes from.', focus: depthMap ? 'Click what should be sharp.' : 'Measuring the depth', effects: 'Click where the middle of the vignette should be.', blur: 'Click where the photo should stay sharp.' }[spotting])}</div>}{before && <div className="pe-hint">{t('Before')}</div>}
                 </main>
                 {!only && panel && photo && <><Grip side="right" width={panelWidth} usual={300} onWidth={setPanelWidth} /><aside className="pe-panel" aria-label={t('Edits')}>
                     <Histogram data={histogram} />
@@ -416,7 +457,21 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
                                 <button type="button" className="ps-btn ps-btn--ghost ps-btn--sm" disabled={!isEdited(recipe)} onClick={() => setDialog('preset')}><i className="bx bx-plus" />{t('Save as preset')}</button></Section>
                             {sections(whole)}
                             <Section title={t('Lens')} edited={touched('lens.')} onReset={reset('lens.')}>{S('lens.distortion', 'Distortion')}{S('lens.vignette', 'Vignetting')}{S('lens.defringe', 'Defringe', { min: 0 })}</Section>
-                            <Section title={t('Effects')} edited={touched('effects.')} onReset={reset('effects.')}>{S('effects.vignette', 'Vignette')}{S('effects.midpoint', 'Midpoint', { min: 0 })}{S('effects.feather', 'Feather', { min: 0 })}{S('effects.grain', 'Grain', { min: 0 })}{S('effects.grainSize', 'Grain size', { min: 0 })}</Section>
+                            <Section title={t('Vignette')} edited={touched(...VIGNETTE)} onReset={reset(...VIGNETTE)}>{S('effects.vignette', 'Strength')}{S('effects.midpoint', 'Midpoint', { min: 0 })}{S('effects.feather', 'Feather', { min: 0 })}{ends('effects')}</Section>
+                            <Section title={t('Blur vignette')} edited={touched('blur.')} onReset={reset('blur.')}><div className="pe-tabs">{BLURS.map((b) => <button type="button" key={b} aria-pressed={get(recipe, 'blur.type') === b} onClick={() => put({ 'blur.type': b })}>{t(BLUR_NAMES[b])}</button>)}</div>{S('blur.amount', 'Strength', { min: 0 })}{get(recipe, 'blur.type') === 'motion' && S('blur.angle', 'Direction', { min: -90, max: 90 })}{S('blur.midpoint', 'Midpoint', { min: 0 })}{S('blur.feather', 'Feather', { min: 0 })}{ends('blur')}</Section>
+                            <Section title={t('Grain')} edited={touched('effects.grain')} onReset={reset('effects.grain')}>{S('effects.grain', 'Strength', { min: 0 })}{S('effects.grainSize', 'Grain size', { min: 0 })}</Section>
+                        </>}
+                        {tool === 'fx' && <>
+                            <Section title={t('One click')} open edited={touched('fx.')} onReset={reset('fx.')}><p className="pe-help">{t('Fitted to this photo. Change anything below afterwards.')}</p><div className="pe-kinds">{MOODS.filter((m) => deep || !DEEP.has(m.kind)).map((m) => <button type="button" key={m.kind} onClick={() => useMood(m.kind)}><i className={`bx ${m.icon}`} />{t(m.name)}</button>)}</div>{touched('fx.') && S('fx.amount', 'All effects', { min: 0 })}{!deep && fxDepth && <p className="pe-help">{t('This photo has effects that follow its depth. Open it in PlainShow Photo on a computer to make them.')}</p>}</Section>
+                            <Section title={t('Light source')} open edited={touched('fx.sun', 'fx.rays', 'fx.relight')} onReset={reset('fx.sun', 'fx.rays', 'fx.relight')}><div className="pe-row">{place('sun', 'Place the light')}<button type="button" className="ps-btn ps-btn--ghost ps-btn--sm" onClick={() => put({ 'fx.sunPoint': brightest(bare0()) })}><i className="bx bx-search-alt" />{t('Find it')}</button></div>
+                                {S('fx.sun', 'Glow', { min: 0 })}{S('fx.sunSize', 'Size', { min: 0 })}{S('fx.sunWarm', 'Warmth', { track: WARM })}{S('fx.rays', 'Light rays', { min: 0 })}{S('fx.raysLength', 'Ray length', { min: 0 })}{deep && S('fx.relight', 'Light on the scene', { min: 0 })}</Section>
+                            <Section title={t('Bloom')} open edited={touched('fx.bloom', 'fx.halation')} onReset={reset('fx.bloom', 'fx.halation')}>{S('fx.bloom', 'Strength', { min: 0 })}{S('fx.bloomFrom', 'Only brighter than', { min: 0 })}{S('fx.bloomSize', 'Size', { min: 0 })}{S('fx.bloomWarm', 'Warmth', { track: WARM })}{S('fx.halation', 'Red film glow', { min: 0 })}</Section>
+                            <Section title={t('Stars and streaks')} edited={touched('fx.stars')} onReset={reset('fx.stars')}><div className="pe-tabs">{([[1, 'Streak'], [2, 'Four points'], [3, 'Six points'], [4, 'Eight points']] as const).map(([n, name]) => <button type="button" key={n} aria-pressed={get(recipe, 'fx.starsPoints') === n} onClick={() => put({ 'fx.starsPoints': n })}>{t(name)}</button>)}</div>{S('fx.stars', 'Strength', { min: 0 })}{S('fx.starsLength', 'Length', { min: 0 })}{S('fx.starsAngle', 'Angle', { min: -90, max: 90 })}</Section>
+                            <Section title={t('Dream glow')} edited={touched('fx.dream')} onReset={reset('fx.dream')}>{S('fx.dream', 'Strength', { min: 0 })}{S('fx.dreamSize', 'Softness', { min: 0 })}</Section>
+                            {deep && <><Section title={t('Depth blur')} edited={touched('fx.focus')} onReset={reset('fx.focus')}>{S('fx.focusBlur', 'Strength', { min: 0 })}{(get(recipe, 'fx.focusBlur') as number) > 0 && <><div className="pe-row">{place('focus', 'Choose what is sharp')}<button type="button" className="ps-btn ps-btn--ghost ps-btn--sm" disabled={get(recipe, 'fx.focus') === -1} onClick={() => put({ 'fx.focus': -1 })}>{t('Automatic')}</button></div>
+                                <Slider label={t('Sharp at')} min={0} max={100} base={focusNow} value={focusNow} onChange={(v, done) => put({ 'fx.focus': v }, done)} />{S('fx.focusRange', 'Sharp depth', { min: 0 })}</>}</Section>
+                            <Section title={t('Mist')} edited={touched('fx.mist')} onReset={reset('fx.mist')}>{S('fx.mist', 'Strength', { min: 0 })}{S('fx.mistFrom', 'Starts at', { min: 0 })}{S('fx.mistWarm', 'Warmth', { track: WARM })}</Section></>}
+                            <Section title={t('Light leak')} edited={touched('fx.leak')} onReset={reset('fx.leak')}>{S('fx.leak', 'Strength', { min: 0 })}{S('fx.leakAngle', 'Side', { min: 0, max: 360 })}{S('fx.leakHue', 'Color', { min: 0, max: 360, track: WHEEL })}</Section>
                         </>}
                         {tool === 'crop' && <Section title={t('Crop and geometry')} open edited={touched('geometry.')} onReset={reset('geometry.')}>
                             <div className="pe-tabs pe-tabs--wrap">{RATIOS.map(([name, r]) => <button type="button" key={name} aria-pressed={ratio === r} onClick={() => setRatioNow(r)}>{t(name)}</button>)}</div>
@@ -443,7 +498,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
                         </>}
                     </div>
                 </aside></>}
-                {!only && photo && <nav className="pe-rail" aria-label={t('Tools')}>{T('bx-slider', 'Edit (E)', () => use('edit'), tool === 'edit')}{T('bx-crop', 'Crop (R)', () => use('crop'), tool === 'crop')}{T('bx-band-aid', 'Healing (Q)', () => use('heal'), tool === 'heal')}{T('bx-shape-circle', 'Masking (W)', () => use('mask'), tool === 'mask')}</nav>}
+                {!only && photo && <nav className="pe-rail" aria-label={t('Tools')}>{T('bx-slider', 'Edit (E)', () => use('edit'), tool === 'edit')}{T('bxs-magic-wand', 'Effects (G)', () => use('fx'), tool === 'fx')}{T('bx-crop', 'Crop (R)', () => use('crop'), tool === 'crop')}{T('bx-band-aid', 'Healing (Q)', () => use('heal'), tool === 'heal')}{T('bx-shape-circle', 'Masking (W)', () => use('mask'), tool === 'mask')}</nav>}
             </div>
             {photos.length > (only ? 1 : 0) && filmstrip && !(only && full) && <div className="pe-strip" role="listbox" aria-multiselectable aria-label={t('Photos')}>{photos.map((p) => <button type="button" role="option" key={p.id} aria-selected={selected.has(p.id)} className={`pe-thumb${p.id === current ? ' is-current' : ''}`} title={p.name} onClick={(e) => pick(e, p)} onContextMenu={(e) => { e.preventDefault(); if (!selected.has(p.id)) setSelected(new Set([p.id])); setMenu({ x: Math.min(e.clientX, innerWidth - 220), y: Math.max(8, e.clientY - 210) }); }}>{thumbs[p.id] ? <img src={thumbs[p.id]} alt={p.name} draggable={false} /> : <i className="bx bx-image" />}{isRaw(p.name, p.mime) && <b className="pe-raw">RAW</b>}{edited.has(p.id) && <i className="bx bx-slider pe-thumb__edited" title={t('Edited')} />}</button>)}</div>}
             <footer className="pe-status">

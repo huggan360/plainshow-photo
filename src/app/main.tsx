@@ -1,11 +1,13 @@
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { joinPresets } from '../core/auto.ts';
 import type { Recipe } from '../core/recipe.ts';
 import { cloud, cloudHost } from '../ui/cloud.ts';
 import type { Ask, Cloud } from '../ui/cloud.ts';
 import Editor from '../ui/Editor.tsx';
 import type { Files, Host, Leaf, Photo, SaveAs } from '../ui/host.ts';
 import { t, useWords } from '../ui/i18n.ts';
+import type { Preset } from '../ui/presets.ts';
 import { Browse, cloudPath } from './Browse.tsx';
 import type { Account } from './Browse.tsx';
 
@@ -65,6 +67,7 @@ const local: Host = {
     saveEdit: async (photo, recipe) => { await answer('edit/' + id(photo), JSON.stringify(recipe)); return 'saved'; },
     loadMask: async (photo, part) => { const file = await (await call(`mask/${id(photo)}/${part}`)).blob(); return file.size ? file : null; },
     saveMask: async (photo, part, file) => answer(`mask/${id(photo)}/${part}`, file),
+    small: async (photo) => { const file = await (await call('small/' + id(photo))).blob(); if (!file.size) throw new Error('small'); return file; }, keepSmall: async (photo, file) => answer('small/' + id(photo), file),
     save: async (photo, file, as: SaveAs) => answer(`save/${id(photo)}/${as.where}/${encodeURIComponent(as.name)}`, file),
     presets: async () => (await call('presets')).json(), savePresets: async (all) => answer('presets', JSON.stringify(all)),
     open: async (folder) => { await call(folder ? 'open/folder' : 'open'); }, asViewer: async () => answer('viewer', 'x'),
@@ -77,6 +80,23 @@ const ask: Ask = async (app, path, init = {}) => {
 const mine = (leaf: Leaf): Leaf => ({ ...leaf, id: 'l:' + leaf.id, ...(leaf.kind === 'photo' ? { photo: leaf.id } : {}) });
 type Setup = { lang: string; theme: string; accent: string; version: string; own: boolean; words: Record<string, string> };
 function dress(setup: Setup) { useWords(setup.words); Object.assign(document.documentElement, { lang: setup.lang }); Object.assign(document.documentElement.dataset, { theme: setup.theme, accent: setup.accent }); }
+/**
+ * One set of presets for photos on this computer and in Cloud. They live on this computer and are
+ * joined with Cloud's when it can be reached, so nothing waits for a connection.
+ */
+function presetShelf(cloud: Cloud | null, who: string): Pick<Host, 'presets' | 'savePresets'> {
+    const met = 'photo-presets:' + who, before = () => { try { return JSON.parse(localStorage.getItem(met) ?? '[]') as Preset[]; } catch { return []; } };
+    const join = async (mine: Preset[]) => {
+        if (!cloud) return mine;
+        try {
+            const theirs = await cloud.freshPresets(), all = joinPresets(before(), mine, theirs), ids = (list: Preset[]) => list.map((p) => p.id).join();
+            if (ids(all) !== ids(theirs)) await cloud.savePresets(all);
+            if (ids(all) !== ids(mine)) await local.savePresets(all);
+            localStorage.setItem(met, JSON.stringify(all.map((p) => ({ id: p.id })))); return all;
+        } catch { return mine; } // later, when Cloud answers again
+    };
+    return { presets: async () => join(await local.presets()), savePresets: async (all) => { await local.savePresets(all); await join(all); } };
+}
 type View = { at: 'local' } | { at: 'browse' } | { at: 'cloud'; ids: string[]; start?: string; album: number; name?: string };
 function App({ first, setup }: { first: Account; setup: Setup }) {
     const [opened, setOpened] = useState(0), [look, setLook] = useState(false), [looks, setLooks] = useState(setup), [start, setStart] = useState<string>(), [view, setView] = useState<View>({ at: 'local' }), [account, setAccount] = useState(first), [asked, setAsked] = useState('');
@@ -117,10 +137,10 @@ function App({ first, setup }: { first: Account; setup: Setup }) {
         };
     }, [shelf, browse]);
     const program = useMemo<Partial<Host>>(() => ({
-        files, version: looks.version, asViewer: local.asViewer,
+        files, ...presetShelf(shelf, who), version: looks.version, asViewer: local.asViewer,
         settings: { theme: looks.theme, accent: looks.accent, lang: looks.own ? looks.lang : '', set: async (values) => { await answer('settings', JSON.stringify(values)); const next = await (await call('setup')).json() as Setup; dress(next); setLooks(next); } },
         account: { name: account.signedIn ? `${account.user}, ${account.server.replace(/^https?:\/\//, '')}` : t('Not signed in'), signedIn: account.signedIn, change: async () => { if (account.signedIn) { await answer('sign-out', 'x'); setView({ at: 'local' }); } else browse(); } },
-    }), [files, looks, account, browse]);
+    }), [files, looks, account, browse, shelf, who]);
     const here = useMemo<Host>(() => ({ ...local, places: who ? ['copy', 'replace', 'cloud'] : ['copy', 'replace'], cloud: browse, ...program, save: (photo, file, as) => (as.where === 'cloud' && server ? server.cloud.upload(as.name, file) : local.save(photo, file, as)) }), [who, server, program]);
     const there = useMemo<Host | null>(() => (view.at === 'cloud' && server?.key === key ? cloudHost(server.cloud, view.ids, (name, file) => answer('download/' + encodeURIComponent(name), file), { segment, close: browse, cloud: browse, open: local.open, ...program }) : null), [view, server, key, program]);
     if (view.at === 'local') return <Editor key="local" host={here} start={start} opened={opened} viewer={look} />;

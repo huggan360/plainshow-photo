@@ -212,6 +212,10 @@ int main(int argc, char **argv) {
   cloud.testing = !drive.isEmpty();
   cloud.changed = [&] { page->runJavaScript("window.cloudChanged?.(" + QString::fromUtf8(json(cloud.state())) + ")"); };
   cloud.start();
+  const Library::Shelf shelf{(drive.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::CacheLocation) : data) + "/thumbnails"};
+  QThreadPool small;
+  small.setMaxThreadCount(std::clamp(QThread::idealThreadCount() / 2, 1, 4));
+  small.start([shelf] { shelf.tidy(); });
   files.get = [&](QStringList path, QWebEngineUrlRequestJob *job) {
     const auto what = path.value(0), id = path.value(1);
     if (what == "account") return Server::reply(job, "application/json", json(cloud.state())), true;
@@ -230,6 +234,36 @@ int main(int argc, char **argv) {
       auto lang = settings.value("lang", QLocale::system().name().left(2)).toString();
       QFile words(":/lang/" + lang + ".json");
       return Server::reply(job, "application/json", json({{"lang", words.exists() ? lang : "en"}, {"theme", settings.value("theme", "dark").toString()}, {"accent", settings.value("accent", "orange").toString()}, {"version", APP_VERSION}, {"own", settings.contains("lang")}, {"words", words.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(words.readAll()).object() : QJsonObject()}})), true;
+    }
+    if (what == "small") { // small/<id>: a small copy, or nothing when only the page can read the photo
+      const auto path = library.path(id);
+      if (path.isEmpty()) return false;
+      small.start([path, shelf, job = QPointer(job), &window] {
+        const auto key = path + "|" + Library::version(QFileInfo(path));
+        auto jpeg = shelf.get(key);
+        if (jpeg.isEmpty()) {
+          QImageReader reader(path);
+          reader.setAutoTransform(true);
+          static const QSet<QString> plain = {"jpg", "jpeg", "png", "webp", "gif", "bmp", "avif"};
+          if (plain.contains(QFileInfo(path).suffix().toLower()) && reader.canRead()) {
+            const auto size = reader.size();
+            if (size.isValid()) reader.setScaledSize(size.scaled(480, 480, Qt::KeepAspectRatio).boundedTo(size));
+            auto image = reader.read();
+            QBuffer out(&jpeg);
+            out.open(QIODevice::WriteOnly);
+            if (!image.isNull()) {
+              // Clear parts are white here, as in the file dialogs of most programs.
+              QImage flat(image.size(), QImage::Format_RGB32);
+              flat.fill(Qt::white);
+              QPainter(&flat).drawImage(0, 0, image);
+              flat.save(&out, "JPEG", 84);
+              shelf.put(key, jpeg);
+            }
+          }
+        }
+        QMetaObject::invokeMethod(&window, [job, jpeg] { if (job) Server::reply(job, "image/jpeg", jpeg); });
+      });
+      return true;
     }
     if (what == "file") {
       auto file = new QFile(library.path(id), job);
@@ -306,6 +340,7 @@ int main(int argc, char **argv) {
       ok = Library::write(target, body);
     }
     if (what == "presets") ok = library.savePresets(body);
+    if (what == "small" && !library.path(id).isEmpty()) shelf.put(library.path(id) + "|" + Library::version(QFileInfo(library.path(id))), body), ok = true;
     if (what == "edit") ok = library.saveEdit(id, body);
     if (what == "mask") ok = library.saveMask(id, path.value(2), body);
     if (what == "save" && !library.path(id).isEmpty()) {

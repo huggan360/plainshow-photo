@@ -3,7 +3,7 @@ export const VERTEX = `#version 300 es
 uniform bool uFlip; out vec2 uv;
 void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=uFlip?vec2(p.x,1.-p.y):p; gl_Position=vec4(p*2.-1.,0,1); }`;
 
-const HEAD = `#version 300 es
+export const HEAD = `#version 300 es
 precision highp float; precision highp sampler2DArray; precision highp sampler2D; in vec2 uv; out vec4 o;
 const vec3 L=vec3(.2126,.7152,.0722);
 vec3 enc(vec3 c){ c=max(c,0.); return mix(c*12.92,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c)); }
@@ -73,17 +73,28 @@ void main(){ vec2 at=uv; vec4 a=uSet[0],b=uSet[1],d=uSet[2],e=vec4(uVibrance,0,0
  for(int i=0;i<uCount;i++) if(W[i]>0.){ vec2 tint=own(4,i).zw; c=graded(c,vec3(tint.x,tint.y*1.6,0),W[i],g); if(own(16,i).z>0.){ w=ranges(own(17,i).xy,g)*W[i]; for(int k=0;k<4;k++) c=graded(c,own(k<3?13+k:18,i).xyz,w[k],g); } }
  c=clamp(c,0.,1.); if(uOverlay>=0) c=mix(c,vec3(.95,.2,.12),shown*.55); o=vec4(c,1); }`;
 
-/** Crop, straighten, perspective and lens, then sharpening, vignette and grain at the output size. */
-export const FINISH = HEAD + `uniform sampler2D uImage; uniform vec4 uCrop; uniform vec2 uSize,uPersp,uFlipXY,uPx; uniform float uAngle,uDistort,uLensV; uniform int uTurns; uniform vec3 uSharp; uniform vec3 uVig; uniform vec2 uGrain; uniform vec2 uOut;
+/** Crop, straighten, perspective and lens, then sharpening, vignettes, light leak and grain at the output size. */
+export const FINISH = HEAD + `uniform sampler2D uImage; uniform vec4 uCrop; uniform vec2 uSize,uPersp,uFlipXY,uPx; uniform float uAngle,uDistort,uLensV; uniform int uTurns; uniform vec3 uSharp; uniform vec3 uVig,uBlur,uLeak; uniform vec3 uVigAt,uBlurAt; uniform int uBlurKind; uniform float uBlurAngle,uTall; uniform sampler2D uMip; uniform vec2 uGrain; uniform vec2 uOut;
 float hash(vec2 p){ vec3 q=fract(vec3(p.xyx)*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
 float noise(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+1.),f.x),f.y)*2.-1.; }
-void main(){ vec2 d=(uCrop.xy+uv*uCrop.zw-.5)*uSize; float cs=cos(uAngle),sn=sin(uAngle); d=vec2(cs*d.x+sn*d.y,-sn*d.x+cs*d.y);
- d/=max(.1,1.+uPersp.x*d.x/uSize.x+uPersp.y*d.y/uSize.y); float r=dot(d,d)/dot(uSize,uSize)*4.; d*=1.+uDistort*r;
- vec2 p=(d/uSize)*uFlipXY; if(uTurns==1)p=vec2(p.y,-p.x); else if(uTurns==2)p=-p; else if(uTurns==3)p=vec2(-p.y,p.x); p+=.5;
+// 0 in the middle, 1 in the corners. at: middle and shape, from a rectangle (-1) over the photo's own oval (0) to a circle (1).
+float edge(vec3 at,vec2 range){ vec2 q=(uv-at.xy)*2.,k=mix(vec2(1),uOut/min(uOut.x,uOut.y),max(at.z,0.)); float n=2.+14.*pow(max(-at.z,0.),2.); q=abs(q)*k; float r=pow(pow(q.x,n)+pow(q.y,n),1./n)/pow(pow(k.x,n)+pow(k.y,n),1./n); return smoothstep(range.x,range.x+range.y+.01,r); }
+vec2 place(vec2 at,out float r){ vec2 d=(uCrop.xy+at*uCrop.zw-.5)*uSize; float cs=cos(uAngle),sn=sin(uAngle); d=vec2(cs*d.x+sn*d.y,-sn*d.x+cs*d.y);
+ d/=max(.1,1.+uPersp.x*d.x/uSize.x+uPersp.y*d.y/uSize.y); r=dot(d,d)/dot(uSize,uSize)*4.; d*=1.+uDistort*r;
+ vec2 p=(d/uSize)*uFlipXY; if(uTurns==1)p=vec2(p.y,-p.x); else if(uTurns==2)p=-p; else if(uTurns==3)p=vec2(-p.y,p.x); return p+.5; }
+vec3 soft(vec2 q,float lod){ float r; return textureLod(uMip,place(q,r),lod).rgb; }
+vec3 blurred(float v){ vec2 one=vec2(uOut.y/uOut.x,1); float size=v*.07,n=0.; vec3 s=vec3(0); float tall=uTall*uCrop.w; vec2 mid=uBlurAt.xy,off=(uv-mid)/one;
+ float line=uBlurKind==2?length(off)*v*.35:uBlurKind==3?length(off)*v*.5:size*2.; float lod=uBlurKind<2?max(0.,log2(size*tall/5.)):max(0.,log2(line*tall/40.));
+ for(int i=0;i<56;i++){ float f=(float(i)+.5)/56.,w=1.; vec2 q; if(uBlurKind<2){ float a=float(i)*2.39996323,k=sqrt(f); q=uv+vec2(cos(a),sin(a))*k*size*one; if(uBlurKind==0) w=exp(-k*k*2.5); }
+  else if(uBlurKind==2) q=mid+(uv-mid)*(1.-(f-.5)*v*.35); else if(uBlurKind==3){ float a=(f-.5)*v*.5; q=mid+vec2(cos(a)*off.x-sin(a)*off.y,sin(a)*off.x+cos(a)*off.y)*one; } else q=uv+vec2(cos(uBlurAngle),sin(uBlurAngle))*(f-.5)*size*2.*one;
+  q=clamp(q,0.,1.); vec3 t=soft(q,lod); if(uBlurKind==1) w=1.+8.*pow(clamp(dot(t,L),0.,1.),6.); s+=t*w; n+=w; } return s/n; }
+void main(){ float r; vec2 p=place(uv,r);
  if(any(lessThan(p,vec2(-1e-5)))||any(greaterThan(p,vec2(1.00001)))){ o=vec4(0); return; }
  vec3 c=texture(uImage,p).rgb;
  if(uSharp.x>0.){ vec3 s=vec3(0); float n=0.; for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){ float w=(x==0?2.:1.)*(y==0?2.:1.); s+=texture(uImage,p+vec2(x,y)*uPx*uSharp.y).rgb*w; n+=w; } float e=dot(c-s/n,L); c+=e*uSharp.x*2.5*smoothstep(uSharp.z*.08,uSharp.z*.16+.001,abs(e)); }
+ if(uBlur.x>0.){ float v=edge(uBlurAt,uBlur.yz)*uBlur.x; if(v>.002) c=mix(c,blurred(v),smoothstep(.002,.08,v)); }
  c*=1.+uLensV*r*.6;
- if(uVig.x!=0.){ vec2 q=(uv-.5)*2.; float v=smoothstep(uVig.y,uVig.y+uVig.z+.01,length(q)/1.414); c=uVig.x<0.?c*(1.+uVig.x*v):mix(c,vec3(1),uVig.x*v); }
+ if(uVig.x!=0.){ float v=edge(uVigAt,uVig.yz); c=uVig.x<0.?c*(1.+uVig.x*v):mix(c,vec3(1),uVig.x*v); }
+ if(uLeak.x>0.){ vec2 q=(uv-.5)*vec2(uOut.x/uOut.y,1); float a=dot(uv-.5,vec2(cos(uLeak.y),sin(uLeak.y)))+.5+noise(q*1.7+uLeak.y)*.13+noise(q*4.1)*.04,t=smoothstep(.52,1.25,a); vec3 hue=mix(rgb(vec3(uLeak.z,.85,1)),rgb(vec3(fract(uLeak.z+.09),.55,1)),smoothstep(.75,1.2,a)); c=enc(1.-(1.-dec(c))*exp(-hue*t*uLeak.x*2.6)); }
  if(uGrain.x>0.){ float g=clamp(dot(c,L),0.,1.); c+=noise(uv*uOut/max(uOut.x,uOut.y)*2400./uGrain.y)*uGrain.x*.16*(.3+2.8*g*(1.-g)); }
  o=vec4(clamp(c,0.,1.),1); }`;

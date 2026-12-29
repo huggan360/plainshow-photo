@@ -92,6 +92,31 @@ public:
     return found.isEmpty() ? QString() : id(found.first());
   }
   static QString id(const QString &path) { return QCryptographicHash::hash(path.toUtf8(), QCryptographicHash::Sha256).toHex().left(24); }
+  // Small copies of photos, so a folder shows at once the next time. They can
+  // always be made again: the ones not used for longest go when there are many.
+  struct Shelf {
+    QString folder;
+    qint64 most = 300 << 20;
+    QString place(const QString &key) const { return folder + "/" + QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha256).toHex().left(32) + ".jpg"; }
+    QByteArray get(const QString &key) const {
+      QFile file(place(key));
+      if (!file.exists() || !file.open(QIODevice::ReadWrite)) return {};
+      file.setFileTime(QDateTime::currentDateTime(), QFileDevice::FileModificationTime); // used now
+      return file.readAll();
+    }
+    void put(const QString &key, const QByteArray &jpeg) const {
+      if (jpeg.startsWith("\xff\xd8") && QDir().mkpath(folder)) write(place(key), jpeg);
+    }
+    // Oldest first, until a tenth of the room is free again.
+    void tidy() const {
+      auto all = QDir(folder).entryInfoList({"*.jpg"}, QDir::Files, QDir::Time);
+      qint64 sum = 0;
+      for (const auto &info : all) sum += info.size();
+      if (sum <= most) return;
+      while (!all.isEmpty() && sum > most * 9 / 10) sum -= all.last().size(), QFile::remove(all.takeLast().absoluteFilePath());
+    }
+  };
+  static QString version(const QFileInfo &info) { return QString::number(info.lastModified().toMSecsSinceEpoch(), 36) + "-" + QString::number(info.size(), 36); }
   QString path(const QString &id) const { return files.value(id); }
   void add(const QString &path) {
     auto key = id(path);
@@ -105,7 +130,7 @@ public:
       QFileInfo info(files[key]);
       if (!info.isFile()) continue;
       static const QMap<QString, QString> web = {{"jpg", "image/jpeg"}, {"jpeg", "image/jpeg"}, {"png", "image/png"}, {"webp", "image/webp"}, {"avif", "image/avif"}, {"gif", "image/gif"}, {"bmp", "image/bmp"}};
-      out += QJsonObject{{"id", key}, {"name", info.fileName()}, {"mime", web.value(info.suffix().toLower(), "image/x-dcraw")}, {"version", QString::number(info.lastModified().toMSecsSinceEpoch(), 36) + "-" + QString::number(info.size(), 36)}};
+      out += QJsonObject{{"id", key}, {"name", info.fileName()}, {"mime", web.value(info.suffix().toLower(), "image/x-dcraw")}, {"version", version(info)}};
     }
     return out;
   }

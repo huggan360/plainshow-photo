@@ -12,7 +12,7 @@
 
 namespace {
 constexpr int N = Segmenter::SIZE;
-struct File { const char *name, *sha256; qint64 size; };
+struct File { const char *name, *sha256; qint64 size; const char *address = nullptr; };
 // Pinned copies; licences and authors are listed in the repository's README.
 const QString SOURCE = "https://huggingface.co/GamutPhoto/gamut-models/resolve/cb221423f2ca851e0ac672e3c0feb3c0598a45aa/";
 constexpr File SUBJECT{"birefnet_lite_fp16.onnx", "311cfd8088ee71224ba0687b00dfad1ed28fc05aae0ce64e87965cc3d4b29d6a", 114538787};
@@ -21,6 +21,8 @@ constexpr File LIGHT{"isnet-general-use.onnx", "60920e99c45464f2ba57bee2ad08c919
 constexpr File SKY{"skyseg.onnx", "ab9c34c64c3d821220a2886a4a06da4642ffa14d5b30e8d5339056a089aa1d39", 175997079};
 constexpr File ENCODER{"sam2.1_hiera_tiny_encoder.onnx", "667384d1e686de6828b841ac8a24db0fafa2b3452494225f82eeedac56141230", 109471931};
 constexpr File DECODER{"sam2.1_hiera_tiny_decoder.onnx", "c40f5aa7d37b681cd500481a85d44839fd81c93dce1e86271a2c866470d22105", 16519561};
+// How far away everything is: Depth Anything V2 Small, Apache-2.0.
+constexpr File DEPTH{"depth_anything_v2_small_fp16.onnx", "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04", 49642442, "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_fp16.onnx"};
 const QString LIGHT_SOURCE = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/";
 // What can be used without pushing other programs into swap.
 qint64 freeMemory() {
@@ -82,7 +84,7 @@ Plane average(const Plane &in, int r) {
   return out;
 }
 // Moves a coarse mask's edge onto the picture's own edges (guided filter).
-void follow(Plane &mask, const QByteArray &rgba, int r) {
+void follow(Plane &mask, const QByteArray &rgba, int r, bool firm = true) {
   Plane guide(mask.size()), gg(mask.size()), gm(mask.size());
   auto p = reinterpret_cast<const uchar *>(rgba.constData());
   for (size_t i = 0; i < mask.size(); ++i) { guide[i] = (.299f * p[i * 4] + .587f * p[i * 4 + 1] + .114f * p[i * 4 + 2]) / 255; gg[i] = guide[i] * guide[i]; gm[i] = guide[i] * mask[i]; }
@@ -90,7 +92,7 @@ void follow(Plane &mask, const QByteArray &rgba, int r) {
   Plane a(mask.size()), b(mask.size());
   for (size_t i = 0; i < mask.size(); ++i) { a[i] = (cv[i] - mg[i] * mm[i]) / (vg[i] - mg[i] * mg[i] + 4e-4f); b[i] = mm[i] - a[i] * mg[i]; }
   a = average(a, r); b = average(b, r);
-  for (size_t i = 0; i < mask.size(); ++i) mask[i] = std::clamp(((a[i] * guide[i] + b[i]) - .1f) / .8f, 0.f, 1.f);
+  for (size_t i = 0; i < mask.size(); ++i) { const float v = a[i] * guide[i] + b[i]; mask[i] = std::clamp(firm ? (v - .1f) / .8f : v, 0.f, 1.f); }
 }
 } // namespace
 
@@ -107,7 +109,7 @@ struct Segmenter::Models {
     if (QFileInfo(path).size() == file.size) return; // checked when it was saved
     QDir().mkpath(folder);
     QNetworkAccessManager net;
-    QNetworkRequest request(QUrl((file.name == QLatin1String(LIGHT.name) ? LIGHT_SOURCE : SOURCE) + file.name));
+    QNetworkRequest request(QUrl(file.address ? QString(file.address) : (file.name == QLatin1String(LIGHT.name) ? LIGHT_SOURCE : SOURCE) + file.name));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     request.setTransferTimeout(30000);
     QSaveFile out(path);
@@ -201,6 +203,26 @@ struct Segmenter::Models {
       job.progress(.9, "Following the edges");
       follow(mask, job.picture, 12);
       return mask;
+    }
+    if (job.kind == "depth") { // 1 is near, 0 far away
+      fetch(DEPTH, job, 0, .5);
+      job.progress(.55, "Measuring the depth");
+      auto &model = session(DEPTH);
+      check();
+      constexpr int side = 518;
+      auto data = input(job.picture, side);
+      auto far = floats(infer(model, data, side)[0]);
+      check();
+      if (far.size() != size_t(side) * side) throw Problem{"The model gave an unexpected answer."};
+      // A few odd points must not squeeze all the rest together.
+      auto sorted = far;
+      std::sort(sorted.begin(), sorted.end());
+      const float low = sorted[sorted.size() / 200], range = std::max(sorted[sorted.size() - 1 - sorted.size() / 200] - low, 1e-4f);
+      for (auto &v : far) v = std::clamp((v - low) / range, 0.f, 1.f);
+      job.progress(.9, "Following the edges");
+      auto map = enlarge(far.data(), side);
+      follow(map, job.picture, 5, false);
+      return map;
     }
     if (job.kind == "object") {
       fetch(ENCODER, job, 0, .4);

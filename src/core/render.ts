@@ -1,6 +1,8 @@
-import { COLORS, get } from './recipe.ts';
+import { COLORS, DEPTH_MAP, get } from './recipe.ts';
 import type { Mask, MaskPart, Recipe, Settings } from './recipe.ts';
 import { BLUR, DEVELOP, FINISH, INPUT, MASK, VERTEX } from './shaders.ts';
+import { BRIGHT, DEPTH, GLOW } from './fx.ts';
+import { autoFocus } from './auto.ts';
 
 /** Local adjustments, in the order the shader reads them, with their slider range. */
 export const LOCAL = [['exposure', 1], ['contrast', 100], ['highlights', 100], ['shadows', 100], ['whites', 100], ['blacks', 100], ['temp', 100], ['tint', 100], ['texture', 100], ['clarity', 100], ['dehaze', 100], ['saturation', 100]] as const;
@@ -22,6 +24,7 @@ export const MAX_MASKS = 8, MAX_SPOTS = 32;
 export type Source = { width: number; height: number } & ({ image: TexImageSource } | { linear: Uint16Array; /** Brightest usable value over white, for RAW. */ headroom?: number; /** Tone curve this photo starts from. */ base?: number[][] });
 export type Spot = { x: number; y: number; sx: number; sy: number; r: number; feather: number; clone?: boolean };
 export type Bitmaps = (part: MaskPart) => { data: Uint8Array; width: number; height: number; version: string } | null;
+export const BLURS = ['soft', 'lens', 'zoom', 'spin', 'motion'] as const;
 type Target = { texture: WebGLTexture; frame: WebGLFramebuffer; width: number; height: number };
 type Uniform = number | boolean | number[] | Float32Array;
 
@@ -51,6 +54,17 @@ export function toSource(recipe: Recipe, width: number, height: number, u: numbe
     return [x + .5, y + .5];
 }
 
+/** Where a point of the original shows in the finished picture: the other way around, found step by step. */
+export function fromSource(recipe: Recipe, width: number, height: number, x: number, y: number): [number, number] {
+    let u = .5, v = .5; const e = 1e-3;
+    for (let i = 0; i < 12; i++) {
+        const [px, py] = toSource(recipe, width, height, u, v), [ax, ay] = toSource(recipe, width, height, u + e, v), [bx, by] = toSource(recipe, width, height, u, v + e);
+        const a = (ax - px) / e, b = (bx - px) / e, c = (ay - py) / e, d = (by - py) / e, det = a * d - b * c, dx = x - px, dy = y - py; if (Math.abs(det) < 1e-9) break;
+        u = Math.min(9, Math.max(-9, u + (d * dx - b * dy) / det)); v = Math.min(9, Math.max(-9, v + (a * dy - c * dx) / det));
+    }
+    return [u, v];
+}
+
 /** A smooth curve through the points that never overshoots (monotone cubic). */
 export function curveTable(points: number[][], size = 1024): Float32Array {
     const p = [...points].sort((a, b) => a[0] - b[0]), n = p.length, out = new Float32Array(size);
@@ -70,12 +84,15 @@ export function curveTable(points: number[][], size = 1024): Float32Array {
 export class Renderer {
     readonly gl: WebGL2RenderingContext;
     private programs = new Map<string, { program: WebGLProgram; at: Map<string, WebGLUniformLocation | null> }>();
-    private source?: Target; private wide?: Target; private fine?: Target; private developed?: Target;
+    private source?: Target; private wide?: Target; private fine?: Target; private developed?: Target; private made?: Target; private madeKey = ''; private mip?: Target; private mipKey = '';
     private maskArray?: { texture: WebGLTexture; width: number; height: number }; private maskKeys: string[] = [];
     private curve?: WebGLTexture; private local?: WebGLTexture; private curveKey = ''; private developKey = ''; private headroom = 1; private base: number[][] | null = null;
     private shapes = new Map<string, { texture: WebGLTexture; version: string }>();
 
-    constructor(readonly canvas: HTMLCanvasElement | OffscreenCanvas) {
+    readonly canvas: HTMLCanvasElement | OffscreenCanvas;
+
+    constructor(canvas: HTMLCanvasElement | OffscreenCanvas) {
+        this.canvas = canvas;
         const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false }) as WebGL2RenderingContext | null;
         if (!gl) throw new Error('This device has no WebGL 2.');
         if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) throw new Error('This graphics card cannot edit photos.');
@@ -133,7 +150,7 @@ export class Renderer {
     load(source: Source) {
         const gl = this.gl, { width, height } = source;
         if (Math.max(width, height) > this.maxSize) throw new Error('This photo is larger than the graphics card can hold.');
-        [this.source, this.wide, this.fine, this.developed].forEach((t) => this.free(t));
+        [this.source, this.wide, this.fine, this.developed, this.made, this.mip].forEach((t) => this.free(t)); this.made = this.mip = undefined; this.madeKey = this.mipKey = '';
         if (this.maskArray) gl.deleteTexture(this.maskArray.texture);
         this.shapes.forEach((s) => gl.deleteTexture(s.texture)); this.shapes.clear();
         this.maskArray = undefined; this.maskKeys = []; this.developKey = ''; this.developed = undefined;
@@ -208,7 +225,7 @@ export class Renderer {
         const gl = this.gl, s = this.source!;
         const masks = Object.values(recipe.masks).filter((m) => m.visible || m.id === overlay).sort((a, b) => a.order - b.order).slice(0, MAX_MASKS);
         this.drawMasks(masks, bitmaps);
-        const settings: Settings = Object.fromEntries(Object.entries(recipe.settings).filter(([key]) => !/^(geometry|effects|lens\.(dist|vig)|detail\.(sharpen|radius|masking))/.test(key)));
+        const settings: Settings = Object.fromEntries(Object.entries(recipe.settings).filter(([key]) => !/^(geometry|effects|blur|fx|lens\.(dist|vig)|detail\.(sharpen|radius|masking))/.test(key)));
         const key = JSON.stringify([settings, masks.map((m) => [m.id, m.visible, m.amount, m.settings]), overlay]);
         if (key === this.developKey && this.developed) return;
         const curves = CHANNELS.map((c) => get(recipe, `curve.${c}`) as number[][]), line = [[0, 0], [1, 1]], own = masks.map((m) => (Object.keys(m.settings).some((k) => k.startsWith('curve.')) ? CHANNELS.map((c) => (m.settings[`curve.${c}`] as number[][] | undefined) ?? line) : null)), curveKey = JSON.stringify([curves, this.base, own]);
@@ -240,6 +257,45 @@ export class Renderer {
         p.draw(this.developed); this.developKey = key;
     }
 
+    /** A smaller copy with ever smaller ones behind it, to blur from. */
+    private mips(from: Target, format: number = this.gl.RGBA16F): Target {
+        const gl = this.gl, scale = Math.min(.5, 2048 / Math.max(from.width, from.height)), width = Math.max(1, Math.round(from.width * scale)), height = Math.max(1, Math.round(from.height * scale));
+        const texture = this.texture(), frame = gl.createFramebuffer()!;
+        gl.texStorage2D(gl.TEXTURE_2D, Math.floor(Math.log2(Math.max(width, height))) + 1, format, width, height); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, frame); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+        return { texture, frame, width, height };
+    }
+    private shrink(to: Target) { const gl = this.gl; gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, to.texture); gl.generateMipmap(gl.TEXTURE_2D); return to; }
+    private smaller(from: Target) { const to = this.mips(from), copy = this.use('input', INPUT); copy.bind(0, 'uImage', from.texture); copy.set({ uLinear: true, uScale: 1 }); copy.draw(to); return this.shrink(to); }
+
+    /** The Effects tab, between developing and cropping. Only drawn again when something it uses changed. */
+    private effects(recipe: Recipe, bitmaps: Bitmaps): Target {
+        const gl = this.gl, base = this.developed!, v = (key: string) => (get(recipe, 'fx.' + key) as number) / 100, all = v('amount'), s = this.source!, aspect = s.width / s.height;
+        const version = get(recipe, 'fx.depth') as string, found = version ? bitmaps({ id: DEPTH_MAP, kind: 'subject', mode: 'add', shape: {}, computedFor: version }) : null, depth = found?.version === version ? found : null;
+        const near = !!depth && (v('focusBlur') > 0 || v('mist') > 0 || v('relight') > 0), glow = ['bloom', 'halation', 'stars', 'dream', 'sun', 'rays'].some((k) => v(k) > 0);
+        if (all <= 0 || (!near && !glow)) { this.free(this.made); this.made = undefined; this.madeKey = ''; return base; }
+        const key = JSON.stringify([this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth]);
+        if (key === this.madeKey && this.made) return this.made;
+        this.free(this.made); this.made = undefined;
+        const map = depth ? this.shape(DEPTH_MAP, depth) : s.texture, sun = get(recipe, 'fx.sunPoint') as number[]; let from = base;
+        const next = (draw: (to: Target) => void) => { const to = this.target(s.width, s.height, gl.RGB10_A2); draw(to); if (from !== base) this.free(from); from = to; };
+        if (near) next((to) => {
+            const small = this.smaller(from), p = this.use('depth', DEPTH), focus = get(recipe, 'fx.focus') as number;
+            p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map);
+            p.set({ uBlur: [v('focusBlur') * all, focus < 0 ? autoFocus(depth!) : focus / 100, v('focusRange')], uMist: [v('mist') * all, v('mistFrom'), v('mistWarm')], uSun: [sun[0], sun[1], v('relight') * all, 0], uSunWarm: v('sunWarm'), uAspect: aspect, uTall: small.height });
+            p.draw(to); this.free(small);
+        });
+        if (glow) next((to) => {
+            const small = this.smaller(from), bright = this.mips(from), b = this.use('bright', BRIGHT);
+            b.bind(0, 'uImage', small.texture); b.bind(1, 'uDepth', map); b.set({ uFrom: v('bloomFrom'), uDeep: !!depth }); b.draw(bright); this.shrink(bright);
+            const p = this.use('glow', GLOW); p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uBright', bright.texture); p.bind(3, 'uDepth', map);
+            p.set({ uBloom: [v('bloom') * all, v('bloomSize'), v('bloomWarm')], uDream: [v('dream') * all, v('dreamSize')], uHalo: v('halation') * all, uStars: [v('stars') * all, v('starsLength'), get(recipe, 'fx.starsPoints') as number, v('starsAngle') * 100 * Math.PI / 180],
+                uSun: [sun[0], sun[1], v('sun') * all, v('sunSize')], uSunX: [v('rays') * all, v('raysLength'), v('sunWarm')], uAspect: aspect, uTall: small.height, uDeep: !!depth });
+            p.draw(to); this.free(small); this.free(bright);
+        });
+        this.made = from; this.madeKey = key; return from;
+    }
+
     /** Draw to the canvas, at its own size. `uncropped` shows the whole frame, for the crop tool. */
     render(recipe: Recipe, options: { bitmaps?: Bitmaps; overlay?: string | null; uncropped?: boolean } = {}) {
         this.finish(recipe, options, { frame: null, width: this.canvas.width, height: this.canvas.height });
@@ -247,8 +303,12 @@ export class Renderer {
     private finish(recipe: Recipe, { bitmaps = () => null, overlay = null, uncropped = false }: { bitmaps?: Bitmaps; overlay?: string | null; uncropped?: boolean }, to: { frame: WebGLFramebuffer | null; width: number; height: number }) {
         if (!this.source) return;
         this.develop(recipe, bitmaps, overlay);
-        const s = this.source, p = this.use('finish', FINISH), v = (k: string) => num(recipe, k), k = Math.max(s.width, s.height) / 6000;
-        p.bind(0, 'uImage', this.developed!.texture); p.int('uTurns', v('geometry.turns'));
+        const s = this.source, v = (k: string) => num(recipe, k), k = Math.max(s.width, s.height) / 6000, picture = overlay ? this.developed! : this.effects(recipe, bitmaps), blur = !uncropped && v('blur.amount') > 0;
+        if (blur) { const key = this.developKey + '|' + (picture === this.developed ? '' : this.madeKey); if (!this.mip || this.mipKey !== key) { this.free(this.mip); this.mip = this.smaller(picture); this.mipKey = key; } }
+        const p = this.use('finish', FINISH), at = (name: string) => [...get(recipe, name + '.center') as number[], v(name + '.shape') / 100];
+        p.bind(0, 'uImage', picture.texture); p.bind(1, 'uMip', blur ? this.mip!.texture : picture.texture); p.int('uBlurKind', Math.max(0, BLURS.indexOf(get(recipe, 'blur.type') as never)));
+        p.set({ uVigAt: at('effects'), uBlur: [blur ? v('blur.amount') / 100 : 0, v('blur.midpoint') / 100, v('blur.feather') / 100], uBlurAt: at('blur'), uBlurAngle: v('blur.angle') * Math.PI / 180, uTall: blur ? this.mip!.height : 1,
+            uLeak: [uncropped || overlay ? 0 : v('fx.leak') * v('fx.amount') / 10000, v('fx.leakAngle') * Math.PI / 180, v('fx.leakHue') / 360] }); p.int('uTurns', v('geometry.turns'));
         p.set({ uCrop: uncropped ? [0, 0, 1, 1] : get(recipe, 'geometry.crop') as number[], uSize: orientedSize(recipe, s.width, s.height), uAngle: v('geometry.angle') * Math.PI / 180, uPersp: [v('geometry.horizontal') / 200, v('geometry.vertical') / 200],
             uFlipXY: [get(recipe, 'geometry.flipX') ? -1 : 1, get(recipe, 'geometry.flipY') ? -1 : 1], uDistort: v('lens.distortion') / 500, uLensV: v('lens.vignette') / 100, uPx: [1 / s.width, 1 / s.height],
             uSharp: [v('detail.sharpen') / 100 * Math.min(1, .35 + k), v('detail.radius'), v('detail.masking') / 100], uVig: uncropped ? [0, 0, 1] : [v('effects.vignette') / 100, v('effects.midpoint') / 100, v('effects.feather') / 100], uGrain: [v('effects.grain') / 100, 1 + v('effects.grainSize') / 25], uOut: [to.width, to.height] });

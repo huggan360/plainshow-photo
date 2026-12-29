@@ -10,6 +10,8 @@ export type Json = null | boolean | number | string | Json[] | { [key: string]: 
 export type Settings = Record<string, Json>;
 
 export type MaskKind = 'subject' | 'sky' | 'background' | 'person' | 'object' | 'brush' | 'linear' | 'radial' | 'color' | 'luminance';
+/** What a model can be asked for: a mask, or how far away everything is. */
+export type AiKind = MaskKind | 'depth';
 export type MaskPart = { id: string; kind: MaskKind; mode: 'add' | 'subtract' | 'intersect'; invert?: boolean; shape: Settings; /** The photo version an AI part was computed for. */ computedFor?: string };
 export type Mask = { id: string; name: string; visible: boolean; amount: number; order: number; parts: MaskPart[]; settings: Settings };
 export type Recipe = { version: number; settings: Settings; masks: Record<string, Mask> };
@@ -28,7 +30,16 @@ export const DEFAULTS: Readonly<Settings> = Object.freeze({
     'grade.blending': 50, 'grade.balance': 0,
     'detail.sharpen': 0, 'detail.radius': 1, 'detail.masking': 0, 'detail.noise': 0, 'detail.colorNoise': 0,
     'lens.distortion': 0, 'lens.vignette': 0, 'lens.defringe': 0,
-    'effects.vignette': 0, 'effects.midpoint': 50, 'effects.feather': 50, 'effects.grain': 0, 'effects.grainSize': 25,
+    'effects.vignette': 0, 'effects.midpoint': 50, 'effects.feather': 50, 'effects.shape': 0, 'effects.center': [.5, .5], 'effects.grain': 0, 'effects.grainSize': 25,
+    'blur.amount': 0, 'blur.type': 'soft', 'blur.midpoint': 25, 'blur.feather': 60, 'blur.shape': 0, 'blur.center': [.5, .5], 'blur.angle': 0,
+    // The Effects tab. Places are in the original's frame; `fx.depth` is the photo version a depth map was made for.
+    'fx.amount': 100, 'fx.depth': '',
+    'fx.sun': 0, 'fx.sunSize': 40, 'fx.sunWarm': 40, 'fx.sunPoint': [.5, .2], 'fx.rays': 0, 'fx.raysLength': 60, 'fx.relight': 0,
+    'fx.bloom': 0, 'fx.bloomFrom': 60, 'fx.bloomSize': 50, 'fx.bloomWarm': 10, 'fx.halation': 0,
+    'fx.stars': 0, 'fx.starsLength': 40, 'fx.starsPoints': 2, 'fx.starsAngle': 0,
+    'fx.dream': 0, 'fx.dreamSize': 40, 'fx.leak': 0, 'fx.leakAngle': 0, 'fx.leakHue': 20,
+    // A focus of -1 follows the nearest thing by the middle.
+    'fx.focusBlur': 0, 'fx.focus': -1, 'fx.focusRange': 25, 'fx.mist': 0, 'fx.mistFrom': 30, 'fx.mistWarm': 0,
     'geometry.crop': [0, 0, 1, 1], 'geometry.angle': 0, 'geometry.turns': 0, 'geometry.flipX': false, 'geometry.flipY': false,
     'geometry.vertical': 0, 'geometry.horizontal': 0,
     'heal.spots': [],
@@ -45,7 +56,8 @@ export const GROUPS = [
     { id: 'grading', prefixes: ['grade.'], on: true },
     { id: 'detail', prefixes: ['detail.'], on: true },
     { id: 'lens', prefixes: ['lens.'], on: true },
-    { id: 'effects', prefixes: ['effects.'], on: true },
+    { id: 'effects', prefixes: ['effects.', 'blur.'], on: true },
+    { id: 'fx', prefixes: ['fx.'], on: true },
     { id: 'geometry', prefixes: ['geometry.'], on: false },
     { id: 'healing', prefixes: ['heal.'], on: false },
     { id: 'aiMasks', prefixes: [], on: true },
@@ -84,7 +96,7 @@ const maskGroup = (mask: Mask): GroupId => (mask.parts.some((p) => isAi(p.kind))
 export function copy(recipe: Recipe, groups: GroupId[]): Clip {
     return structuredClone({
         groups,
-        settings: Object.fromEntries(Object.entries(recipe.settings).filter(([key]) => { const g = groupOf(key); return g !== undefined && groups.includes(g); })),
+        settings: Object.fromEntries(Object.entries(recipe.settings).filter(([key]) => { const g = groupOf(key); return key !== 'fx.depth' && g !== undefined && groups.includes(g); })),
         masks: Object.values(recipe.masks).filter((mask) => groups.includes(maskGroup(mask))),
     });
 }
@@ -108,9 +120,23 @@ export function paste(target: Recipe, clip: Clip, newId: () => string = () => cr
     return { version: VERSION, settings: { ...settings, ...structuredClone(clip.settings) }, masks };
 }
 
-/** AI parts that still have to be computed for this version of the photo. */
-export const pendingAi = (recipe: Recipe, photoVersion: string) => Object.values(recipe.masks)
-    .flatMap((mask) => mask.parts.filter((part) => isAi(part.kind) && part.computedFor !== photoVersion).map((part) => ({ mask: mask.id, part: part.id, kind: part.kind })));
+/** Effects that look at how far away things are. Without a depth map they show nothing. */
+export const usesDepth = (recipe: Recipe) => ['fx.focusBlur', 'fx.mist', 'fx.relight'].some((key) => (get(recipe, key) as number) > 0);
+/** The depth map is kept beside the masks under this name. */
+export const DEPTH_MAP = 'depth';
+
+/** Every picture the edit needs from an AI model, and the photo version it was made for. */
+export const aiParts = (recipe: Recipe): { mask: string; part: string; kind: AiKind; computedFor?: string }[] => [
+    ...Object.values(recipe.masks).flatMap((mask) => mask.parts.filter((part) => isAi(part.kind)).map((part) => ({ mask: mask.id, part: part.id, kind: part.kind, computedFor: part.computedFor }))),
+    ...(usesDepth(recipe) ? [{ mask: '', part: DEPTH_MAP, kind: 'depth' as const, computedFor: get(recipe, 'fx.depth') as string }] : []),
+];
+/** Those that still have to be computed for this version of the photo. */
+export const pendingAi = (recipe: Recipe, photoVersion: string) => aiParts(recipe).filter((part) => part.computedFor !== photoVersion).map(({ mask, part, kind }) => ({ mask, part, kind }));
+/** The edit once these parts are there. */
+export const withAi = (recipe: Recipe, parts: ReadonlySet<string>, version: string): Recipe => ({
+    ...recipe, settings: parts.has(DEPTH_MAP) ? { ...recipe.settings, 'fx.depth': version } : recipe.settings,
+    masks: Object.fromEntries(Object.entries(recipe.masks).map(([id, m]) => [id, { ...m, parts: m.parts.map((p) => (parts.has(p.id) ? { ...p, computedFor: version } : p)) }])),
+});
 
 /**
  * Three-way merge of edits made on two devices since `base`. Different

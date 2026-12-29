@@ -86,7 +86,7 @@ export function FilePanel({ files, place, current, turn, beside, onError }: { fi
 
 const KEYS: [string, [string, string][]][] = [
     ['Photos', [['Left, Right', 'Previous and next photo'], ['Ctrl O', 'Open photos'], ['Ctrl A', 'Select all'], ['Ctrl S', 'Save as']]],
-    ['Editing', [['E', 'Light and color'], ['R', 'Crop'], ['Q', 'Healing'], ['W', 'Masking'], ['Ctrl Z', 'Undo'], ['Ctrl Y', 'Redo'], ['Ctrl C', 'Copy edits'], ['Ctrl V', 'Paste edits']]],
+    ['Editing', [['E', 'Light and color'], ['G', 'Effects'], ['R', 'Crop'], ['Q', 'Healing'], ['W', 'Masking'], ['Ctrl Z', 'Undo'], ['Ctrl Y', 'Redo'], ['Ctrl C', 'Copy edits'], ['Ctrl V', 'Paste edits']]],
     ['Masks', [['O', 'Show overlay'], ['[ and ]', 'Brush size'], ['Alt', 'Erase while painting'], ['Delete', 'Delete mask']]],
     ['View', [['V', 'Only the picture'], ['F', 'Full screen'], ['Z', 'Actual size'], ['\\', 'Before and after']]]];
 export const Shortcuts = ({ onClose }: { onClose: () => void }) => <Dialog title={t('Keyboard shortcuts')} onClose={onClose} footer={null}><div className="pe-keys">{KEYS.map(([name, list]) => <section key={name}><h3>{t(name)}</h3>{list.map(([key, what]) => <p key={key}><span>{t(what)}</span><kbd>{key}</kbd></p>)}</section>)}</div></Dialog>;

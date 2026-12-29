@@ -107,7 +107,29 @@ class Edits {
                 $this->drop($fileId, basename($old), $before);
             }
         }
+        if ($saved) {
+            $this->sweep($this->folder($owner, $fileId), $decoded);
+        }
         return $saved ? $base + 1 : null;
+    }
+
+    /** Removes masks and depth maps no edit uses any more. New ones stay: they arrive before the edit that names them. */
+    private function sweep(Folder|ISimpleFolder|null $folder, object $recipe): void {
+        try {
+            $used = empty($recipe->settings->{'fx.depth'}) ? [] : ['depth.png' => true];
+            foreach ((array)$recipe->masks as $mask) {
+                foreach ($mask->parts ?? [] as $part) {
+                    $used[($part->id ?? '') . '.png'] = true;
+                }
+            }
+            foreach ($folder?->getDirectoryListing() ?? [] as $file) {
+                if (str_ends_with($file->getName(), '.png') && !isset($used[$file->getName()]) && $file->getMTime() < time() - 86400) {
+                    $file->delete();
+                }
+            }
+        } catch (Throwable) {
+            // The edit is saved; the next one tries again.
+        }
     }
 
     /** Makes a stored recipe the next revision, unless another device was first. */

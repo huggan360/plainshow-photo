@@ -73,6 +73,8 @@ export async function cloud(account: string, ask: Ask, album = 0) {
             try { const text = await (await call('/api/presets')).text(); await small.set('presets', new Blob([text])).catch(() => undefined); return JSON.parse(text) as Preset[]; }
             catch (error) { const old = error instanceof Offline ? await small.get('presets').catch(() => undefined) : undefined; if (!old) throw error; return JSON.parse(await old.text()) as Preset[]; }
         },
+        /** Only from the server itself, never the kept copy: for joining lists. */
+        freshPresets: async () => (await (await call('/api/presets')).json()) as Preset[],
         savePresets: async (all: Preset[]) => { await call('/api/presets', { method: 'PUT', json: { presets: JSON.stringify(all) } }); await small.set('presets', new Blob([JSON.stringify(all)])).catch(() => undefined); },
         /** The person's folders, for the file panel. 0 is the top. */
         folder: async (id: number) => { const key = 'folder:' + id; try { const text = await (await call('/api/folders/' + id)).text(); await small.set(key, new Blob([text])).catch(() => undefined); return JSON.parse(text) as Folder; } catch (error) { const old = error instanceof Offline ? await small.get(key).catch(() => undefined) : undefined; if (!old) throw error; return JSON.parse(await old.text()) as Folder; } },
