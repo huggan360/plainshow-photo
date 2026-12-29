@@ -1,0 +1,4 @@
+window.until = async (what, test, ms = 25000) => { const end = performance.now() + ms; for (;;) { let v; try { v = await test(); } catch {} if (v) return v; if (performance.now() > end) throw Error('waited for ' + what + ' ' + (document.querySelector('.pe-error,.pb-problem')?.textContent ?? '')); await new Promise((r) => setTimeout(r, 30)); } }; window.q = (s) => document.querySelector(s); window.qa = (s) => [...document.querySelectorAll(s)];
+await until('the linked photo', () => q('.pe-picture')?.style.visibility === 'visible' && q('.pe-bar__name')?.textContent.includes('.jpg')); await until('its strip', () => qa('.pe-thumb').length === 2); return 'link opened ' + q('.pe-bar__name').textContent + ' in a strip of ' + qa('.pe-thumb').length;
+----
+window.openCloud('photo=60&server=https%3A%2F%2Fother.example.com'); const p = await until('the notice', () => q('.pb-problem')); return p.textContent;

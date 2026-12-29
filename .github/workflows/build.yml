@@ -1,0 +1,64 @@
+name: Photo
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  interface:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npx tsc
+      - run: npm test
+      - run: node node_modules/esbuild/install.js && node build.mjs && git diff --exit-code -- dist cloud/js
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.9.3'
+          arch: win64_msvc2022_64
+          modules: 'qtwebengine qtwebchannel qtpositioning'
+          cache: true
+      - run: python ops/runtime.py
+      - run: cmake -S . -B build -A x64
+      - run: cmake --build build --config Release --parallel 3
+      - run: cmake --install build --prefix "$env:GITHUB_WORKSPACE/out" --config Release
+      - shell: pwsh
+        run: |
+          if (!(Test-Path out/bin/QtWebEngineProcess.exe)) {throw 'WebEngine deployment missing'}
+          Compress-Archive out/* PlainShow-Photo-Windows-x64.zip
+          Get-FileHash PlainShow-Photo-Windows-x64.zip | ForEach-Object { "$($_.Hash)  PlainShow-Photo-Windows-x64.zip" } | Set-Content SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-x64
+          path: |
+            PlainShow-Photo-Windows-x64.zip
+            SHA256SUMS
+  linux:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - run: pacman -Syu --noconfirm --needed git cmake ninja qt6-webengine qtkeychain-qt6 python
+      - uses: actions/checkout@v4
+      - run: python ops/runtime.py
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build -j2
+      - run: |
+          cmake --install build --prefix out
+          tar -C out -czf PlainShow-Photo-Arch-x86_64.tar.gz .
+          sha256sum PlainShow-Photo-Arch-x86_64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Arch-x86_64
+          path: |
+            PlainShow-Photo-Arch-x86_64.tar.gz
+            SHA256SUMS

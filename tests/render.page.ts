@@ -1,0 +1,33 @@
+import { empty, set } from '../src/core/recipe.ts';
+import type { Mask, Recipe } from '../src/core/recipe.ts';
+import { outputSize, Renderer, toSource } from '../src/core/render.ts';
+const out: string[] = [];
+const check = (name: string, ok: boolean, info: unknown = '') => out.push(`${ok ? 'ok' : 'FAIL'} ${name} ${info}`);
+try {
+    const W = 240, H = 160, img = new ImageData(W, H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) img.data.set([Math.round(x / (W - 1) * 255), Math.round(y / (H - 1) * 255), 90, 255], (y * W + x) * 4);
+    const r = new Renderer(new OffscreenCanvas(W, H)); r.load({ width: W, height: H, image: img });
+    const px = (d: ImageData, u: number, v: number) => [...d.data.subarray((Math.min(d.height - 1, Math.floor(v * d.height)) * d.width + Math.min(d.width - 1, Math.floor(u * d.width))) * 4)].slice(0, 3);
+    const e = empty(), lum = (d: ImageData, u: number, v: number) => px(d, u, v).reduce((a, b) => a + b);
+    const plain = r.pixels(e); let worst = 0; for (let i = 0; i < img.data.length; i++) worst = Math.max(worst, Math.abs(img.data[i] - plain.data[i]));
+    check('no edits leaves every pixel alone', worst <= 1, `max diff ${worst}`);
+    for (const key of ['light.exposure', 'light.shadows', 'light.highlights', 'light.whites', 'light.blacks']) { const u = key.includes('shad') || key.includes('black') ? .1 : .7, v = u, n = key.includes('exp') ? 1 : 60; const a = lum(r.pixels(set(e, { [key]: -n })), u, v), b = lum(plain, u, v), c = lum(r.pixels(set(e, { [key]: n })), u, v); check(key + ' darkens and brightens', a < b && b < c, [a, b, c]); }
+    let mono = true; const bright = r.pixels(set(e, { 'light.exposure': 3 })); for (let x = 1; x < W; x++) mono &&= bright.data[x * 4 + 80 * W * 4] >= bright.data[(x - 1) * 4 + 80 * W * 4] - 1; check('strong exposure stays smooth', mono);
+    const warm = px(r.pixels(set(e, { 'wb.temp': 50 })), .5, .5), was = px(plain, .5, .5); check('warmer adds red, removes blue', warm[0] > was[0] && warm[2] < was[2], [was, warm]);
+    const bw = px(r.pixels(set(e, { profile: 'mono' })), .8, .3); check('mono is grey', Math.max(...bw) - Math.min(...bw) <= 1, bw);
+    check('curve lifts', lum(r.pixels(set(e, { 'curve.rgb': [[0, 0], [.5, .7], [1, 1]] })), .5, .5) > lum(plain, .5, .5));
+    const geo: [string, Recipe][] = [['crop', set(e, { 'geometry.crop': [.25, .5, .5, .25] })], ['turn 1', set(e, { 'geometry.turns': 1 })], ['turn 3 and flip', set(e, { 'geometry.turns': 3, 'geometry.flipX': true })], ['angle and perspective', set(e, { 'geometry.angle': 7, 'geometry.vertical': 30, 'geometry.crop': [.2, .2, .6, .6], 'lens.distortion': 40 })]];
+    for (const [name, g] of geo) { const d = r.pixels(g), size = outputSize(g, W, H); let err = 0; for (const [u, v] of [[.2, .3], [.7, .2], [.5, .8]]) { const cu = (Math.floor(u * d.width) + .5) / d.width, cv = (Math.floor(v * d.height) + .5) / d.height, [x, y] = toSource(g, W, H, cu, cv), q = px(d, u, v); err = Math.max(err, Math.abs(q[0] / 255 - (x * W - .5) / (W - 1)), Math.abs(q[1] / 255 - (y * H - .5) / (H - 1))); } check(name + ' matches the pointer maths', err < .012 && d.width === size[0] && d.height === size[1], err.toFixed(4)); }
+    const mask = (parts: Mask['parts'], settings = { exposure: 1.5 }): Recipe => ({ ...e, masks: { m: { id: 'm', name: 'm', visible: true, amount: 100, order: 0, settings, parts } } });
+    const radial = { id: 'p', kind: 'radial', mode: 'add', shape: { x: .25, y: .5, rx: .2, ry: .2, feather: .2 } } as const;
+    let d = r.pixels(mask([radial])); check('radial mask is local', lum(d, .25, .5) > lum(plain, .25, .5) + 60 && Math.abs(lum(d, .8, .5) - lum(plain, .8, .5)) <= 2);
+    d = r.pixels(mask([radial, { id: 'q', kind: 'linear', mode: 'subtract', shape: { x0: 1, y0: 0, x1: 1.01, y1: 0 } }])); check('subtract removes', Math.abs(lum(d, .25, .5) - lum(plain, .25, .5)) <= 2);
+    const half = new Uint8Array(4).fill(0); half[1] = half[3] = 255;
+    d = r.pixels(mask([{ id: 'ai', kind: 'subject', mode: 'add', shape: {} }]), { bitmaps: () => ({ data: half, width: 2, height: 2, version: '1' }) }); check('AI bitmap lands on its side', lum(d, .9, .5) > lum(plain, .9, .5) + 20 && Math.abs(lum(d, .1, .5) - lum(plain, .1, .5)) <= 2);
+    d = r.pixels(mask([{ id: 'ai2', kind: 'sky', mode: 'add', shape: {} }])); check('a mask still being computed changes nothing', Math.abs(lum(d, .9, .5) - lum(plain, .9, .5)) <= 2);
+    for (const key of ['presence.texture', 'presence.clarity', 'presence.dehaze', 'presence.vibrance', 'presence.saturation', 'detail.noise', 'detail.colorNoise', 'effects.vignette', 'effects.grain', 'mixer.orange.lum', 'grade.midtones.lum', 'lens.vignette', 'lens.defringe']) { const q = r.pixels(set(e, { [key]: 60 })); let bad = 0; for (let i = 3; i < q.data.length; i += 4) bad += q.data[i] === 255 ? 0 : 1; check(key + ' draws', bad === 0); }
+    const raw = new Uint16Array(W * H * 3).fill(20000); r.load({ width: W, height: H, linear: raw }); const q = px(r.pixels(e), .5, .5); check('linear RAW is encoded', Math.abs(q[0] - 150) <= 2, q);
+    r.load({ width: W, height: H, image: img }); const t0 = performance.now(); for (let i = 0; i < 20; i++) r.pixels(set(e, { 'light.exposure': i / 20 })); check('time per frame, software GPU', true, ((performance.now() - t0) / 20).toFixed(1) + ' ms');
+    check('no GL errors', r.gl.getError() === 0);
+} catch (error) { out.push('FAIL ' + (error as Error).stack); }
+document.body.textContent = 'RESULT\n' + out.join('\n') + '\nEND';

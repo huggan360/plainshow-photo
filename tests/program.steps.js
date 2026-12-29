@@ -1,0 +1,15 @@
+window.until = async (what, test, ms = 15000) => { const end = performance.now() + ms; while (!await test()) { if (performance.now() > end) throw Error('waited for ' + what + ' ' + (document.querySelector('.pe-error')?.textContent ?? '')); await new Promise((r) => setTimeout(r, 50)); } };
+window.q = (s) => document.querySelector(s); window.byText = (s, text) => [...document.querySelectorAll(s)].find((e) => e.textContent.trim() === text); window.wait = (ms) => new Promise((r) => setTimeout(r, ms));
+window.slide = (label, value) => { const e = document.querySelector(`input[type=range][aria-label="${label}"]`); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, value); e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })); };
+window.shown = () => q('.pe-picture')?.style.visibility === 'visible'; window.api = async (p) => (await fetch('/api/' + p)).json();
+await until('the photo', shown); const list = await api('photos'); if (list.map((p) => p.name).join() !== 'DSC_2.ARW,DSC_10.jpg') throw Error(JSON.stringify(list)); await until('thumbnails', () => document.querySelectorAll('.pe-thumb img').length === 2);
+if ((await fetch('/api/file/nope').catch(() => ({ ok: false }))).ok) throw Error('unknown file served'); return 'folder opened, ' + q('.pe-bar__name').textContent + ' ' + q('.pe-meta').textContent;
+----
+slide('Exposure', 1); const id = (await api('photos'))[1].id; await until('autosave', async () => (await api('edit/' + id))?.settings['light.exposure'] === 1); return 'autosaved to disk';
+----
+document.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true })); await wait(150); byText('.pe-dialog footer button', 'Save').click(); await until('copy saved', () => /Saved DSC_10-edited.jpg/.test(q('.pe-status').textContent)); return 'saved a copy';
+----
+document.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true })); await wait(150); byText('.pe-dialog button', 'Replace original').click(); await wait(100); [...document.querySelectorAll('.pe-dialog footer button')].at(-1).click(); await until('replaced', () => /Saved DSC_10.jpg/.test(q('.pe-status').textContent)); await until('reloaded', () => shown() && q('.pe-meta').textContent.includes('x'));
+const p = (await api('photos')).find((x) => x.name === 'DSC_10.jpg'); if (await api('edit/' + p.id)) throw Error('edits applied twice'); return 'replaced the original, edits cleared, now ' + q('.pe-meta').textContent;
+----
+document.querySelector('.pe-thumb').click(); await until('RAW', () => shown() && q('.pe-meta').textContent.includes('ISO'), 20000); const t = performance.now(); for (let i = 0; i < 30; i++) { slide('Exposure', i / 30); await new Promise(requestAnimationFrame); } const each = (performance.now() - t) / 30; const a = (await api('photos'))[0].id; await until('raw saved', async () => (await api('edit/' + a))?.settings); return 'RAW slider: ' + each.toFixed(1) + ' ms a frame';

@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<info xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://apps.nextcloud.com/schema/apps/info.xsd">
+    <id>plainshow_photo</id>
+    <name>PlainShow Photo</name>
+    <summary>Edit photos in PlainShow Cloud</summary>
+    <description>Edits are kept beside each photo and shown on every device. Photos are developed in the browser or in PlainShow Photo, never on the server.</description>
+    <version>0.1.0</version>
+    <licence>agpl</licence>
+    <author>PlainShow</author>
+    <namespace>PlainShowPhoto</namespace>
+    <category>multimedia</category>
+    <bugs>https://github.com/huggan360/plainshow-photo</bugs>
+    <dependencies><nextcloud min-version="34" max-version="34"/></dependencies>
+</info>

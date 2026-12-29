@@ -1,0 +1,19 @@
+# Parts by others
+
+| Part | License | Where |
+| --- | --- | --- |
+| [LibRaw](https://www.libraw.org/), through [libraw-wasm](https://github.com/ybouane/LibRaw-Wasm) (ISC) | LGPL 2.1 | `libraw.wasm`, a separate file that can be replaced |
+| [React](https://react.dev/) | MIT | the interface |
+| [Outfit](https://github.com/Outfitio/Outfit-Fonts), [Bree Serif](https://fonts.google.com/specimen/Bree+Serif) | SIL OFL 1.1 | the interface |
+| [Boxicons](https://boxicons.com/) | MIT, see `boxicons-LICENSE.txt` | the interface |
+| [ONNX Runtime](https://onnxruntime.ai/) | MIT | beside the program |
+| [Qt](https://www.qt.io/) with WebEngine | LGPL 3 | Windows archive |
+
+The AI models are not part of this repository or its archives. The program downloads them when they are first used:
+
+| Model | License as given by its source | From |
+| --- | --- | --- |
+| BiRefNet lite (subject) | MIT | [gamut-models](https://huggingface.co/GamutPhoto/gamut-models) |
+| skyseg (sky) | MIT | gamut-models |
+| SAM 2.1 tiny (object) | Apache 2.0 | gamut-models |
+| IS-Net (subject, light) | Apache 2.0 | [rembg](https://github.com/danielgatis/rembg/releases) |

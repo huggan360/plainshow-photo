@@ -1,0 +1,89 @@
+/** Every pass keeps row 0 at the top of the picture; only drawing to the screen flips. */
+export const VERTEX = `#version 300 es
+uniform bool uFlip; out vec2 uv;
+void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=uFlip?vec2(p.x,1.-p.y):p; gl_Position=vec4(p*2.-1.,0,1); }`;
+
+const HEAD = `#version 300 es
+precision highp float; precision highp sampler2DArray; precision highp sampler2D; in vec2 uv; out vec4 o;
+const vec3 L=vec3(.2126,.7152,.0722);
+vec3 enc(vec3 c){ c=max(c,0.); return mix(c*12.92,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c)); }
+vec3 dec(vec3 c){ c=max(c,0.); return mix(c/12.92,pow((c+.055)/1.055,vec3(2.4)),step(.04045,c)); }
+vec3 hsv(vec3 c){ vec4 K=vec4(0,-1./3.,2./3.,-1); vec4 p=mix(vec4(c.bg,K.wz),vec4(c.gb,K.xy),step(c.b,c.g)); vec4 q=mix(vec4(p.xyw,c.r),vec4(c.r,p.yzx),step(p.x,c.r)); float d=q.x-min(q.w,q.y); return vec3(abs(q.z+(q.w-q.y)/(6.*d+1e-10)),d/(q.x+1e-10),q.x); }
+vec3 rgb(vec3 c){ vec3 p=abs(fract(c.xxx+vec3(1,2./3.,1./3.))*6.-3.); return c.z*mix(vec3(1),clamp(p-1.,0.,1.),c.y); }
+`;
+
+/** Encoded input (JPEG, PNG) to linear light. RAW arrives linear already. */
+export const INPUT = HEAD + `uniform sampler2D uImage; uniform bool uLinear; uniform float uScale;
+void main(){ vec4 c=texture(uImage,uv); o=vec4(uLinear?c.rgb*uScale:dec(c.rgb),1); }`;
+
+export const BLUR = HEAD + `uniform sampler2D uImage; uniform vec2 uStep;
+void main(){ vec3 s=vec3(0); float n=0.; for(int i=-12;i<=12;i++){ float w=exp(-float(i*i)/50.); s+=texture(uImage,uv+uStep*float(i)).rgb*w; n+=w; } o=vec4(s/n,1); }`;
+
+/** One part of a mask, combined with the parts before it. */
+export const MASK = HEAD + `uniform sampler2D uPrev,uImage,uShape; uniform int uKind,uMode; uniform bool uInvert; uniform vec4 uA,uB; uniform float uAspect;
+void main(){ float m=0.; vec2 p=uv;
+ if(uKind==0) m=texture(uShape,p).r;
+ else if(uKind==1){ vec2 a=vec2(uA.x*uAspect,uA.y),b=vec2(uA.z*uAspect,uA.w),q=vec2(p.x*uAspect,p.y),d=b-a; m=1.-smoothstep(0.,1.,dot(q-a,d)/max(dot(d,d),1e-8)); }
+ else if(uKind==2){ vec2 d=(p-uA.xy)*vec2(uAspect,1); float c=cos(uB.x),s=sin(uB.x); d=vec2(c*d.x+s*d.y,-s*d.x+c*d.y)/max(uA.zw,vec2(1e-5)); m=1.-smoothstep(1.-clamp(uB.y,.001,1.),1.,length(d)); }
+ else if(uKind==3){ vec3 a=enc(texture(uImage,p).rgb); vec3 ca=a-dot(a,L),cb=uA.rgb-dot(uA.rgb,L); m=1.-smoothstep(uA.w*.35,uA.w*.7+.01,length(ca-cb)+.25*abs(dot(a-uA.rgb,L))); }
+ else { float l=dot(enc(texture(uImage,p).rgb),L); m=smoothstep(uA.x-uA.z-.001,uA.x,l)*(1.-smoothstep(uA.y,uA.y+uA.z+.001,l)); }
+ if(uInvert)m=1.-m; float q=texture(uPrev,p).r; m=uMode==0?max(q,m):uMode==1?q*(1.-m):q*m; o=vec4(m,m,m,1); }`;
+
+/** Light and colour, in the original's own frame. Masks add to the global values pixel by pixel. */
+export const DEVELOP = HEAD + `uniform sampler2D uImage,uWide,uFine,uCurve; uniform sampler2DArray uMasks;
+uniform vec4 uSet[3]; uniform sampler2D uLocal; uniform float uAmount[8]; uniform int uCount,uSpots,uOverlay; uniform vec4 uSpot[32]; uniform vec2 uSpotX[32];
+uniform float uVibrance,uPeak,uNoise,uColorNoise,uDefringe,uAspect; uniform vec3 uMix[8]; uniform vec3 uGrade[4]; uniform vec2 uGradeX; uniform bool uBase,uCurves,uMono,uMixer; uniform vec2 uPx;
+float Nz,Cn; vec4 own(int k,int i){ return texelFetch(uLocal,ivec2(k,i),0); } // a mask's settings, laid out in render.ts
+vec3 src(vec2 p){ vec3 c=texture(uImage,p).rgb;
+ if(Nz>0.||Cn>0.){ vec3 e=enc(c); float l=dot(e,L); float sl=0.,nl=0.; vec3 sc=vec3(0); float nc=0.;
+  for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){ vec3 t=enc(texture(uImage,p+vec2(x,y)*uPx*1.5).rgb); float tl=dot(t,L),g=exp(-float(x*x+y*y)/5.),d=(tl-l)/(.02+.12*Nz),w=g*exp(-d*d); sl+=tl*w; nl+=w; w=g*exp(-(tl-l)*(tl-l)*60.); sc+=(t-tl)*w; nc+=w; }
+  c=dec(mix(l,sl/nl,Nz)+mix(e-l,sc/nc,Cn)); }
+ return c; }
+float curve(float x,int ch,int row){ float f=clamp(x,0.,1.)*1023.; int i=int(f); return mix(texelFetch(uCurve,ivec2(i,row),0)[ch],texelFetch(uCurve,ivec2(min(i+1,1023),row),0)[ch],fract(f)); }
+vec3 graded(vec3 c,vec3 set,float w,float g){ if(w<=0.||(set.y<=0.&&set.z==0.)) return c; vec3 t=rgb(vec3(set.x,1,1)); t-=dot(t,L); return c+w*(t*set.y*.3*(.25+g*(1.-g)*3.)+set.z*.25*(g*(1.-g)*4.)); }
+vec4 ranges(vec2 x,float g){ float mid=.5-x.y*.3,soft=.1+.4*x.x,lo=1.-smoothstep(mid-soft-.15,mid+soft-.15,g),hi=smoothstep(mid-soft+.15,mid+soft+.15,g); return vec4(lo,max(0.,1.-lo-hi),hi,1); }
+void main(){ vec2 at=uv; vec4 a=uSet[0],b=uSet[1],d=uSet[2],e=vec4(uVibrance,0,0,uNoise); vec2 f=vec2(uColorNoise,uDefringe); float shown=0.; float W[8];
+ for(int i=0;i<uCount;i++){ float m=texture(uMasks,vec3(uv,i)).r; if(i==uOverlay)shown=m; m*=uAmount[i]; W[i]=m; if(m>0.){ a+=own(0,i)*m; b+=own(1,i)*m; d+=own(2,i)*m; e+=own(3,i)*m; f+=own(4,i).xy*m; } }
+ Nz=clamp(e.w,0.,1.); Cn=clamp(f.x,0.,1.); vec3 c=src(at),wide=texture(uWide,at).rgb,fine=texture(uFine,at).rgb;
+ for(int i=0;i<uSpots;i++){ vec2 d=(uv-uSpot[i].xy)*vec2(uAspect,1); float w=1.-smoothstep(uSpotX[i].x*(1.-uSpotX[i].y),uSpotX[i].x,length(d)); if(w>0.){ vec2 q=uv-uSpot[i].xy+abs(uSpot[i].zw); vec3 h=src(q); if(uSpot[i].z>=0.) h*=clamp((texture(uWide,uSpot[i].xy).rgb+.002)/(texture(uWide,abs(uSpot[i].zw)).rgb+.002),.4,2.5); c=mix(c,h,w); fine=mix(fine,h,w); } }
+ if(e.z<0.) c=mix(c,fine,min(1.,-e.z));
+ // a: exposure contrast highlights shadows, b: whites blacks temp tint, d: texture clarity dehaze saturation
+ if(f.y>0.){ vec3 q=enc(c); float edge=smoothstep(.04,.2,length(q-enc(fine))); vec3 h=hsv(q); float purple=smoothstep(.12,.03,abs(h.x-.8)),green=smoothstep(.1,.03,abs(h.x-.36)); c=dec(mix(q,vec3(dot(q,L)),clamp(f.y,0.,1.)*edge*max(purple,green))); }
+ vec3 wb=exp2(vec3(b.z*.6+b.w*.2,-b.w*.4,-b.z*.6+b.w*.2)); wb/=dot(wb,L); c*=wb; wide*=wb; fine*=wb;
+ float base=enc(vec3(dot(wide,L)*exp2(a.x))).r;
+ float ev=a.x+a.z*1.6*smoothstep(.3,1.,base)+a.w*2.*(1.-smoothstep(0.,.55,base));
+ float before=dot(c,L); c*=exp2(ev);
+ float peak=max(uPeak*exp2(max(ev,0.)),1.); const float k=.7; float T=(peak-k)/(1.-k),top=max(c.r,max(c.g,c.b));
+ if(peak>1.&&top>k){ float t=(top-k)/(1.-k),n=k+(1.-k)*t*(1.+t/(T*T))/(1.+t); vec3 per=k+(1.-k)*((c-k)/(1.-k))*(1.+max(c-k,0.)/(1.-k)/(T*T))/(1.+max(c-k,0.)/(1.-k)); per=mix(c,per,step(k,c)); c=mix(c*(n/top),per,.4); }
+ c=enc(c); if(uBase){ float y=clamp(dot(c,L),0.,1.); c=mix(c*(curve(y,0,1)/max(y,1e-4)),vec3(curve(c.r,0,1),curve(c.g,0,1),curve(c.b,0,1)),.6); } float l=dot(c,L);
+ float lb=enc(vec3(before)).r,lw=enc(vec3(dot(wide,L))).r,lf=enc(vec3(dot(fine,L))).r;
+ c+=(d.y*.9*(lb-lw)+d.x*1.4*(lb-lf))*(1.-pow(abs(2.*clamp(l,0.,1.)-1.),3.));
+ if(e.z>0.){ float n=0.; for(int i=0;i<4;i++) n+=enc(vec3(dot(texture(uImage,at+vec2(i<2?i*2-1:0,i<2?0:i*2-5)*uPx*1.2).rgb,L))).r; c+=(enc(vec3(dot(texture(uImage,at).rgb,L))).r-n*.25)*e.z*2.5; }
+ if(d.z!=0.){ float h=d.z*.32; c=(c-h)/(1.-h); float g=dot(c,L); c=g+(c-g)*(1.+d.z*.25); }
+ c=max(c,0.); c+=b.x*.25*c*c*c+b.y*.2*pow(max(1.-c,0.),vec3(4)); c=clamp(c,0.,1.);
+ vec3 s=c*c*(3.-2.*c); c=a.y>=0.?mix(c,s,a.y):mix(c,.5+(c-.5)*.45,-a.y);
+ if(uCurves){ c=vec3(curve(c.r,3,0),curve(c.g,3,0),curve(c.b,3,0)); c=vec3(curve(c.r,0,0),curve(c.g,1,0),curve(c.b,2,0)); }
+ for(int i=0;i<uCount;i++) if(W[i]>0.&&own(16,i).x>0.){ vec3 q=clamp(c,0.,1.); q=vec3(curve(q.r,3,i+2),curve(q.g,3,i+2),curve(q.b,3,i+2)); q=vec3(curve(q.r,0,i+2),curve(q.g,1,i+2),curve(q.b,2,i+2)); c=mix(c,q,W[i]); }
+ if(uMixer){ vec3 h=hsv(c); float x=h.x*360.; float C[9]=float[9](0.,30.,60.,120.,180.,240.,280.,320.,360.); vec3 m=vec3(0);
+  for(int i=0;i<8;i++) if(x>=C[i]&&x<C[i+1]){ float s=smoothstep(0.,1.,(x-C[i])/(C[i+1]-C[i])); int n=(i+1)%8; m=mix(uMix[i],uMix[n],s); for(int k=0;k<uCount;k++) if(W[k]>0.&&own(16,k).y>0.) m+=mix(own(5+i,k).xyz,own(5+n,k).xyz,s)*W[k]; }
+  float g=dot(c,L),w=smoothstep(0.,.15,h.y); if(uMono) c=vec3(g*(1.+m.z*.8*w)); else { c=rgb(vec3(fract(h.x+m.x/12.+1.),h.y,h.z)); float g2=dot(c,L); c=(g2+(c-g2)*(1.+m.y*w))*(1.+m.z*.6*w); } }
+ if(e.y!=0.){ vec3 h=hsv(clamp(c,0.,1.)); c=rgb(vec3(fract(h.x+e.y*.5+1.),h.y,h.z)); }
+ float g=dot(c,L); if(uMono) c=vec3(g); else { float sat=max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b)); c=g+(c-g)*max(0.,(1.+d.w)*(1.+e.x*(1.-sat)*(e.x>0.?1.:.8))); }
+ g=clamp(dot(c,L),0.,1.); vec4 w=ranges(uGradeX,g); for(int i=0;i<4;i++) c=graded(c,uGrade[i],w[i],g);
+ for(int i=0;i<uCount;i++) if(W[i]>0.){ vec2 tint=own(4,i).zw; c=graded(c,vec3(tint.x,tint.y*1.6,0),W[i],g); if(own(16,i).z>0.){ w=ranges(own(17,i).xy,g)*W[i]; for(int k=0;k<4;k++) c=graded(c,own(k<3?13+k:18,i).xyz,w[k],g); } }
+ c=clamp(c,0.,1.); if(uOverlay>=0) c=mix(c,vec3(.95,.2,.12),shown*.55); o=vec4(c,1); }`;
+
+/** Crop, straighten, perspective and lens, then sharpening, vignette and grain at the output size. */
+export const FINISH = HEAD + `uniform sampler2D uImage; uniform vec4 uCrop; uniform vec2 uSize,uPersp,uFlipXY,uPx; uniform float uAngle,uDistort,uLensV; uniform int uTurns; uniform vec3 uSharp; uniform vec3 uVig; uniform vec2 uGrain; uniform vec2 uOut;
+float hash(vec2 p){ vec3 q=fract(vec3(p.xyx)*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+float noise(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+1.),f.x),f.y)*2.-1.; }
+void main(){ vec2 d=(uCrop.xy+uv*uCrop.zw-.5)*uSize; float cs=cos(uAngle),sn=sin(uAngle); d=vec2(cs*d.x+sn*d.y,-sn*d.x+cs*d.y);
+ d/=max(.1,1.+uPersp.x*d.x/uSize.x+uPersp.y*d.y/uSize.y); float r=dot(d,d)/dot(uSize,uSize)*4.; d*=1.+uDistort*r;
+ vec2 p=(d/uSize)*uFlipXY; if(uTurns==1)p=vec2(p.y,-p.x); else if(uTurns==2)p=-p; else if(uTurns==3)p=vec2(-p.y,p.x); p+=.5;
+ if(any(lessThan(p,vec2(-1e-5)))||any(greaterThan(p,vec2(1.00001)))){ o=vec4(0); return; }
+ vec3 c=texture(uImage,p).rgb;
+ if(uSharp.x>0.){ vec3 s=vec3(0); float n=0.; for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){ float w=(x==0?2.:1.)*(y==0?2.:1.); s+=texture(uImage,p+vec2(x,y)*uPx*uSharp.y).rgb*w; n+=w; } float e=dot(c-s/n,L); c+=e*uSharp.x*2.5*smoothstep(uSharp.z*.08,uSharp.z*.16+.001,abs(e)); }
+ c*=1.+uLensV*r*.6;
+ if(uVig.x!=0.){ vec2 q=(uv-.5)*2.; float v=smoothstep(uVig.y,uVig.y+uVig.z+.01,length(q)/1.414); c=uVig.x<0.?c*(1.+uVig.x*v):mix(c,vec3(1),uVig.x*v); }
+ if(uGrain.x>0.){ float g=clamp(dot(c,L),0.,1.); c+=noise(uv*uOut/max(uOut.x,uOut.y)*2400./uGrain.y)*uGrain.x*.16*(.3+2.8*g*(1.-g)); }
+ o=vec4(clamp(c,0.,1.),1); }`;

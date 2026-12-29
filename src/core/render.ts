@@ -1,0 +1,283 @@
+import { COLORS, get } from './recipe.ts';
+import type { Mask, MaskPart, Recipe, Settings } from './recipe.ts';
+import { BLUR, DEVELOP, FINISH, INPUT, MASK, VERTEX } from './shaders.ts';
+
+/** Local adjustments, in the order the shader reads them, with their slider range. */
+export const LOCAL = [['exposure', 1], ['contrast', 100], ['highlights', 100], ['shadows', 100], ['whites', 100], ['blacks', 100], ['temp', 100], ['tint', 100], ['texture', 100], ['clarity', 100], ['dehaze', 100], ['saturation', 100]] as const;
+/** What a mask can change besides `LOCAL`, by the key in its settings. Curves, mixer and grading use the names of the whole photo's settings. */
+const MORE = [['vibrance', 100], ['hue', 100], ['sharpen', 100], ['noise', 100], ['colorNoise', 100], ['defringe', 100], ['tintHue', 360], ['tintSat', 100]] as const;
+const RANGES = ['shadows', 'midtones', 'highlights', 'global'], CHANNELS = ['red', 'green', 'blue', 'rgb'], OWN = 19;
+/** One row of the settings texture: 0-4 values, 5-12 mixer, 13-15 and 18 grading, 16 which of those are used, 17 how grading blends. */
+function ownRow(m: Settings): number[] {
+    const row = new Array<number>(OWN * 4).fill(0), n = (k: string, other = 0) => (typeof m[k] === 'number' ? m[k] as number : other);
+    LOCAL.forEach(([k, range], i) => { row[i] = n(k) / range; }); MORE.forEach(([k, range], i) => { row[12 + i] = n(k) / range; });
+    COLORS.forEach((c, i) => ['hue', 'sat', 'lum'].forEach((k, j) => { row[(5 + i) * 4 + j] = n(`mixer.${c}.${k}`) / 100; }));
+    RANGES.forEach((r, i) => [['hue', 360], ['sat', 100], ['lum', 100]].forEach(([k, range], j) => { row[(i < 3 ? 13 + i : 18) * 4 + j] = n(`grade.${r}.${k}`) / (range as number); }));
+    ['curve.', 'mixer.', 'grade.'].forEach((p, i) => { row[64 + i] = Object.keys(m).some((k) => k.startsWith(p)) ? 1 : 0; });
+    row[68] = n('grade.blending', 50) / 100; row[69] = n('grade.balance') / 100;
+    return row;
+}
+export const MAX_MASKS = 8, MAX_SPOTS = 32;
+
+export type Source = { width: number; height: number } & ({ image: TexImageSource } | { linear: Uint16Array; /** Brightest usable value over white, for RAW. */ headroom?: number; /** Tone curve this photo starts from. */ base?: number[][] });
+export type Spot = { x: number; y: number; sx: number; sy: number; r: number; feather: number; clone?: boolean };
+export type Bitmaps = (part: MaskPart) => { data: Uint8Array; width: number; height: number; version: string } | null;
+type Target = { texture: WebGLTexture; frame: WebGLFramebuffer; width: number; height: number };
+type Uniform = number | boolean | number[] | Float32Array;
+
+const num = (recipe: Recipe, key: string) => get(recipe, key) as number;
+
+/** The oriented size, before cropping. */
+export function orientedSize(recipe: Recipe, width: number, height: number): [number, number] {
+    return num(recipe, 'geometry.turns') % 2 ? [height, width] : [width, height];
+}
+export function outputSize(recipe: Recipe, width: number, height: number): [number, number] {
+    const [w, h] = orientedSize(recipe, width, height), crop = get(recipe, 'geometry.crop') as number[];
+    return [Math.max(1, Math.round(w * crop[2])), Math.max(1, Math.round(h * crop[3]))];
+}
+
+/** Where a point of the finished picture (0 to 1) comes from in the original. Mirrors FINISH. */
+export function toSource(recipe: Recipe, width: number, height: number, u: number, v: number): [number, number] {
+    const [w, h] = orientedSize(recipe, width, height), crop = get(recipe, 'geometry.crop') as number[];
+    const a = num(recipe, 'geometry.angle') * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+    let x = (crop[0] + u * crop[2] - .5) * w, y = (crop[1] + v * crop[3] - .5) * h;
+    [x, y] = [c * x + s * y, -s * x + c * y];
+    const p = Math.max(.1, 1 + num(recipe, 'geometry.horizontal') / 200 * x / w + num(recipe, 'geometry.vertical') / 200 * y / h);
+    x /= p; y /= p;
+    const k = 1 + num(recipe, 'lens.distortion') / 500 * (x * x + y * y) / (w * w + h * h) * 4;
+    x = x * k / w * (get(recipe, 'geometry.flipX') ? -1 : 1); y = y * k / h * (get(recipe, 'geometry.flipY') ? -1 : 1);
+    const turns = num(recipe, 'geometry.turns');
+    if (turns === 1) [x, y] = [y, -x]; else if (turns === 2) [x, y] = [-x, -y]; else if (turns === 3) [x, y] = [-y, x];
+    return [x + .5, y + .5];
+}
+
+/** A smooth curve through the points that never overshoots (monotone cubic). */
+export function curveTable(points: number[][], size = 1024): Float32Array {
+    const p = [...points].sort((a, b) => a[0] - b[0]), n = p.length, out = new Float32Array(size);
+    const slope = p.slice(1).map((q, i) => (q[1] - p[i][1]) / Math.max(1e-6, q[0] - p[i][0]));
+    const m = p.map((_, i) => i === 0 ? slope[0] ?? 0 : i === n - 1 ? slope[n - 2] : slope[i - 1] * slope[i] <= 0 ? 0 : 2 / (1 / slope[i - 1] + 1 / slope[i]));
+    for (let i = 0, j = 0; i < size; i++) {
+        const x = i / (size - 1);
+        while (j < n - 2 && x > p[j + 1][0]) j++;
+        if (n < 2 || x <= p[0][0]) { out[i] = p[0]?.[1] ?? x; continue; }
+        if (x >= p[n - 1][0]) { out[i] = p[n - 1][1]; continue; }
+        const h = Math.max(1e-6, p[j + 1][0] - p[j][0]), t = (x - p[j][0]) / h, t2 = t * t, t3 = t2 * t;
+        out[i] = Math.min(1, Math.max(0, (2 * t3 - 3 * t2 + 1) * p[j][1] + (t3 - 2 * t2 + t) * h * m[j] + (-2 * t3 + 3 * t2) * p[j + 1][1] + (t3 - t2) * h * m[j + 1]));
+    }
+    return out;
+}
+
+export class Renderer {
+    readonly gl: WebGL2RenderingContext;
+    private programs = new Map<string, { program: WebGLProgram; at: Map<string, WebGLUniformLocation | null> }>();
+    private source?: Target; private wide?: Target; private fine?: Target; private developed?: Target;
+    private maskArray?: { texture: WebGLTexture; width: number; height: number }; private maskKeys: string[] = [];
+    private curve?: WebGLTexture; private local?: WebGLTexture; private curveKey = ''; private developKey = ''; private headroom = 1; private base: number[][] | null = null;
+    private shapes = new Map<string, { texture: WebGLTexture; version: string }>();
+
+    constructor(readonly canvas: HTMLCanvasElement | OffscreenCanvas) {
+        const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false }) as WebGL2RenderingContext | null;
+        if (!gl) throw new Error('This device has no WebGL 2.');
+        if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) throw new Error('This graphics card cannot edit photos.');
+        this.gl = gl;
+        gl.bindVertexArray(gl.createVertexArray());
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    }
+    get maxSize() { return this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE) as number; }
+    get size(): [number, number] { return this.source ? [this.source.width, this.source.height] : [0, 0]; }
+
+    private use(name: string, code: string) {
+        const gl = this.gl;
+        let entry = this.programs.get(name);
+        if (!entry) {
+            const program = gl.createProgram()!;
+            for (const [type, text] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, code]] as const) {
+                const shader = gl.createShader(type)!;
+                gl.shaderSource(shader, text); gl.compileShader(shader); gl.attachShader(program, shader);
+                if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(`${name}: ${gl.getShaderInfoLog(shader)}`);
+            }
+            gl.linkProgram(program);
+            if (!gl.getProgramParameter(program, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(`${name}: ${gl.getProgramInfoLog(program)}`);
+            this.programs.set(name, entry = { program, at: new Map() });
+        }
+        gl.useProgram(entry.program);
+        const at = (key: string) => { if (!entry!.at.has(key)) entry!.at.set(key, gl.getUniformLocation(entry!.program, key)); return entry!.at.get(key)!; };
+        return {
+            int: (key: string, value: number) => gl.uniform1i(at(key), value),
+            set: (values: Record<string, Uniform>) => { for (const [key, value] of Object.entries(values)) {
+                if (typeof value === 'number') gl.uniform1f(at(key), value);
+                else if (typeof value === 'boolean') gl.uniform1i(at(key), value ? 1 : 0);
+                else (gl as never as Record<string, Function>)[`uniform${value.length}fv`].call(gl, at(key), value);
+            } },
+            list: (key: string, size: 1 | 2 | 3 | 4, value: number[]) => { if (value.length) (gl as never as Record<string, Function>)[`uniform${size}fv`].call(gl, at(key), value); },
+            bind: (unit: number, key: string, texture: WebGLTexture, target: number = gl.TEXTURE_2D) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(target, texture); gl.uniform1i(at(key), unit); },
+            draw: (to: { frame: WebGLFramebuffer | null; width: number; height: number }) => { gl.bindFramebuffer(gl.FRAMEBUFFER, to.frame); gl.viewport(0, 0, to.width, to.height); gl.uniform1i(at('uFlip'), to.frame ? 0 : 1); gl.drawArrays(gl.TRIANGLES, 0, 3); },
+        };
+    }
+    private texture(target: number = this.gl.TEXTURE_2D, filter: number = this.gl.LINEAR) {
+        const gl = this.gl, texture = gl.createTexture()!;
+        gl.activeTexture(gl.TEXTURE7); gl.bindTexture(target, texture);
+        for (const [key, value] of [[gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(target, key, value);
+        return texture;
+    }
+    private target(width: number, height: number, format: number = this.gl.RGBA16F): Target {
+        const gl = this.gl, texture = this.texture(), frame = gl.createFramebuffer()!;
+        gl.texStorage2D(gl.TEXTURE_2D, 1, format, width, height);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('Not enough graphics memory for this photo.');
+        return { texture, frame, width, height };
+    }
+    private free(target?: Target) { if (target) { this.gl.deleteTexture(target.texture); this.gl.deleteFramebuffer(target.frame); } }
+
+    load(source: Source) {
+        const gl = this.gl, { width, height } = source;
+        if (Math.max(width, height) > this.maxSize) throw new Error('This photo is larger than the graphics card can hold.');
+        [this.source, this.wide, this.fine, this.developed].forEach((t) => this.free(t));
+        if (this.maskArray) gl.deleteTexture(this.maskArray.texture);
+        this.shapes.forEach((s) => gl.deleteTexture(s.texture)); this.shapes.clear();
+        this.maskArray = undefined; this.maskKeys = []; this.developKey = ''; this.developed = undefined;
+        const upload = this.texture(gl.TEXTURE_2D, gl.NEAREST);
+        let scale = 1; this.headroom = 1; this.base = 'linear' in source ? source.base ?? null : null;
+        if ('linear' in source) {
+            // Half floats keep RAW's full range and need no extension to filter.
+            const half = new Uint16Array(width * height * 4), table = halfTable();
+            for (let i = 0, j = 0; i < source.linear.length; i += 3, j += 4) { half[j] = table[source.linear[i]]; half[j + 1] = table[source.linear[i + 1]]; half[j + 2] = table[source.linear[i + 2]]; half[j + 3] = 0x3c00; }
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, half);
+            this.headroom = scale = source.headroom ?? 1;
+        } else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, source.image);
+        this.source = this.target(width, height);
+        const input = this.use('input', INPUT);
+        input.bind(0, 'uImage', upload); input.set({ uLinear: 'linear' in source, uScale: scale }); input.draw(this.source);
+        gl.deleteTexture(upload);
+        this.wide = this.blurred(8, 1 / 40); this.fine = this.blurred(2, 1 / 700);
+    }
+    private blurred(divide: number, radius: number): Target {
+        const s = this.source!, w = Math.max(1, Math.round(s.width / divide)), h = Math.max(1, Math.round(s.height / divide));
+        const a = this.target(w, h), b = this.target(w, h), step = Math.max(s.width, s.height) * radius / 5;
+        let from = s;
+        for (const [to, x, y] of [[a, step / s.width, 0], [b, 0, step / s.height]] as const) { const blur = this.use('blur', BLUR); blur.bind(0, 'uImage', from.texture); blur.set({ uStep: [x, y] }); blur.draw(to); from = to; }
+        this.free(a);
+        return b;
+    }
+
+    private drawMasks(masks: Mask[], bitmaps: Bitmaps) {
+        const gl = this.gl, s = this.source!, shrink = Math.min(1, 2048 / Math.max(s.width, s.height)), w = Math.max(1, Math.round(s.width * shrink)), h = Math.max(1, Math.round(s.height * shrink));
+        if (!this.maskArray) {
+            const texture = this.texture(gl.TEXTURE_2D_ARRAY);
+            gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, w, h, MAX_MASKS);
+            this.maskArray = { texture, width: w, height: h }; this.maskKeys = [];
+        }
+        let pair: Target[] | null = null;
+        masks.forEach((mask, layer) => {
+            const found = mask.parts.map((part) => (['linear', 'radial', 'color', 'luminance'].includes(part.kind) ? null : bitmaps(part)));
+            const key = JSON.stringify([mask.parts, found.map((f) => f?.version)]);
+            if (this.maskKeys[layer] === key) return;
+            pair ??= [this.target(w, h, gl.RGBA8), this.target(w, h, gl.RGBA8)];
+            let [from, to] = pair;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, from.frame); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+            mask.parts.forEach((part, index) => {
+                const n = (name: string, other: number) => (typeof part.shape[name] === 'number' ? part.shape[name] as number : other);
+                const kind = { linear: 1, radial: 2, color: 3, luminance: 4 }[part.kind as string] ?? 0, bitmap = found[index];
+                if (kind === 0 && !bitmap) return; // still being computed
+                const pass = this.use('mask', MASK);
+                pass.bind(0, 'uPrev', from.texture); pass.bind(1, 'uImage', s.texture); pass.bind(2, 'uShape', bitmap ? this.shape(part.id, bitmap) : s.texture);
+                pass.int('uKind', kind); pass.int('uMode', { add: 0, subtract: 1, intersect: 2 }[part.mode]);
+                pass.set({ uInvert: !!part.invert, uAspect: s.width / s.height,
+                    uA: kind === 1 ? [n('x0', .5), n('y0', 0), n('x1', .5), n('y1', .5)] : kind === 2 ? [n('x', .5), n('y', .5), n('rx', .3), n('ry', .3)] : kind === 3 ? [n('r', 0), n('g', 0), n('b', 0), n('range', .5)] : [n('min', 0), n('max', 1), n('soft', .1), 0],
+                    uB: [n('angle', 0), n('feather', .5), 0, 0] });
+                pass.draw(to); [from, to] = [to, from];
+            });
+            gl.bindFramebuffer(gl.FRAMEBUFFER, from.frame); gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.maskArray!.texture);
+            gl.copyTexSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, 0, 0, w, h);
+            this.maskKeys[layer] = key; this.developKey = '';
+        });
+        (pair as Target[] | null)?.forEach((t) => this.free(t));
+    }
+    private shape(id: string, bitmap: { data: Uint8Array; width: number; height: number; version: string }) {
+        const gl = this.gl, old = this.shapes.get(id);
+        if (old?.version === bitmap.version) return old.texture;
+        if (old) gl.deleteTexture(old.texture);
+        const texture = this.texture();
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, bitmap.width, bitmap.height, 0, gl.RED, gl.UNSIGNED_BYTE, bitmap.data);
+        this.shapes.set(id, { texture, version: bitmap.version });
+        return texture;
+    }
+
+    private develop(recipe: Recipe, bitmaps: Bitmaps, overlay: string | null) {
+        const gl = this.gl, s = this.source!;
+        const masks = Object.values(recipe.masks).filter((m) => m.visible || m.id === overlay).sort((a, b) => a.order - b.order).slice(0, MAX_MASKS);
+        this.drawMasks(masks, bitmaps);
+        const settings: Settings = Object.fromEntries(Object.entries(recipe.settings).filter(([key]) => !/^(geometry|effects|lens\.(dist|vig)|detail\.(sharpen|radius|masking))/.test(key)));
+        const key = JSON.stringify([settings, masks.map((m) => [m.id, m.visible, m.amount, m.settings]), overlay]);
+        if (key === this.developKey && this.developed) return;
+        const curves = CHANNELS.map((c) => get(recipe, `curve.${c}`) as number[][]), line = [[0, 0], [1, 1]], own = masks.map((m) => (Object.keys(m.settings).some((k) => k.startsWith('curve.')) ? CHANNELS.map((c) => (m.settings[`curve.${c}`] as number[][] | undefined) ?? line) : null)), curveKey = JSON.stringify([curves, this.base, own]);
+        if (!this.curve || this.curveKey !== curveKey) {
+            this.curve ??= this.texture(gl.TEXTURE_2D, gl.NEAREST);
+            const tables = curves.map((c) => curveTable(c)), data = new Float32Array(4096 * (2 + MAX_MASKS)), start = curveTable(this.base ?? [[0, 0], [1, 1]]);
+            for (let i = 0; i < 4096; i++) { data[i] = tables[i % 4][i >> 2]; data[4096 + i] = start[i >> 2]; }
+            own.forEach((set, k) => set?.map((c) => curveTable(c)).forEach((table, c) => { for (let i = 0; i < 1024; i++) data[4096 * (2 + k) + i * 4 + c] = table[i]; }));
+            gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, this.curve);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 1024, 2 + MAX_MASKS, 0, gl.RGBA, gl.FLOAT, data); this.curveKey = curveKey;
+        }
+        this.developed ??= this.target(s.width, s.height);
+        const p = this.use('develop', DEVELOP), v = (k: string) => num(recipe, k);
+        p.bind(0, 'uImage', s.texture); p.bind(1, 'uWide', this.wide!.texture); p.bind(2, 'uFine', this.fine!.texture); p.bind(3, 'uCurve', this.curve); p.bind(4, 'uMasks', this.maskArray!.texture, gl.TEXTURE_2D_ARRAY);
+        const globals = ['light.exposure', 'light.contrast', 'light.highlights', 'light.shadows', 'light.whites', 'light.blacks', 'wb.temp', 'wb.tint', 'presence.texture', 'presence.clarity', 'presence.dehaze', 'presence.saturation'];
+        p.list('uSet', 4, globals.map((k, i) => v(k) / LOCAL[i][1]));
+        this.local ??= this.texture(gl.TEXTURE_2D, gl.NEAREST); const rows = new Float32Array(OWN * 4 * MAX_MASKS); masks.forEach((m, i) => rows.set(ownRow(m.settings), i * OWN * 4));
+        gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, this.local); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, OWN, MAX_MASKS, 0, gl.RGBA, gl.FLOAT, rows); p.bind(5, 'uLocal', this.local);
+        p.list('uAmount', 1, masks.map((m) => (m.visible ? m.amount / 100 : 0)));
+        const spots = (get(recipe, 'heal.spots') as unknown as Spot[]).slice(0, MAX_SPOTS);
+        // A negative source marks a plain clone.
+        p.list('uSpot', 4, spots.flatMap((q) => [q.x, q.y, q.clone ? -Math.max(q.sx, 1e-6) : q.sx, q.sy])); p.list('uSpotX', 2, spots.flatMap((q) => [q.r, q.feather]));
+        const mix = COLORS.flatMap((c) => ['hue', 'sat', 'lum'].map((k) => v(`mixer.${c}.${k}`) / 100));
+        p.list('uMix', 3, mix);
+        p.list('uGrade', 3, ['shadows', 'midtones', 'highlights', 'global'].flatMap((r) => [v(`grade.${r}.hue`) / 360, v(`grade.${r}.sat`) / 100, v(`grade.${r}.lum`) / 100]));
+        p.int('uCount', masks.length); p.int('uSpots', spots.length); p.int('uOverlay', overlay ? masks.findIndex((m) => m.id === overlay) : -1);
+        p.set({ uVibrance: v('presence.vibrance') / 100, uPeak: this.headroom, uNoise: v('detail.noise') / 100, uColorNoise: v('detail.colorNoise') / 100, uDefringe: v('lens.defringe') / 100, uAspect: s.width / s.height,
+            uGradeX: [v('grade.blending') / 100, v('grade.balance') / 100], uBase: !!this.base, uCurves: curves.some((c) => JSON.stringify(c) !== '[[0,0],[1,1]]'), uMono: get(recipe, 'profile') === 'mono', uMixer: mix.some((x) => x !== 0) || masks.some((m) => Object.keys(m.settings).some((k) => k.startsWith('mixer.'))), uPx: [1 / s.width, 1 / s.height] });
+        p.draw(this.developed); this.developKey = key;
+    }
+
+    /** Draw to the canvas, at its own size. `uncropped` shows the whole frame, for the crop tool. */
+    render(recipe: Recipe, options: { bitmaps?: Bitmaps; overlay?: string | null; uncropped?: boolean } = {}) {
+        this.finish(recipe, options, { frame: null, width: this.canvas.width, height: this.canvas.height });
+    }
+    private finish(recipe: Recipe, { bitmaps = () => null, overlay = null, uncropped = false }: { bitmaps?: Bitmaps; overlay?: string | null; uncropped?: boolean }, to: { frame: WebGLFramebuffer | null; width: number; height: number }) {
+        if (!this.source) return;
+        this.develop(recipe, bitmaps, overlay);
+        const s = this.source, p = this.use('finish', FINISH), v = (k: string) => num(recipe, k), k = Math.max(s.width, s.height) / 6000;
+        p.bind(0, 'uImage', this.developed!.texture); p.int('uTurns', v('geometry.turns'));
+        p.set({ uCrop: uncropped ? [0, 0, 1, 1] : get(recipe, 'geometry.crop') as number[], uSize: orientedSize(recipe, s.width, s.height), uAngle: v('geometry.angle') * Math.PI / 180, uPersp: [v('geometry.horizontal') / 200, v('geometry.vertical') / 200],
+            uFlipXY: [get(recipe, 'geometry.flipX') ? -1 : 1, get(recipe, 'geometry.flipY') ? -1 : 1], uDistort: v('lens.distortion') / 500, uLensV: v('lens.vignette') / 100, uPx: [1 / s.width, 1 / s.height],
+            uSharp: [v('detail.sharpen') / 100 * Math.min(1, .35 + k), v('detail.radius'), v('detail.masking') / 100], uVig: uncropped ? [0, 0, 1] : [v('effects.vignette') / 100, v('effects.midpoint') / 100, v('effects.feather') / 100], uGrain: [v('effects.grain') / 100, 1 + v('effects.grainSize') / 25], uOut: [to.width, to.height] });
+        p.draw(to);
+    }
+    /** The finished picture's pixels, top row first: exports, previews and histograms. */
+    pixels(recipe: Recipe, options: { bitmaps?: Bitmaps; max?: number } = {}): ImageData {
+        const [w, h] = outputSize(recipe, ...this.size), scale = Math.min(1, (options.max ?? Infinity) / Math.max(w, h));
+        const gl = this.gl, to = this.target(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)), gl.RGBA8);
+        try {
+            this.finish(recipe, options, to);
+            const out = new ImageData(to.width, to.height);
+            gl.readPixels(0, 0, to.width, to.height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(out.data.buffer));
+            return out;
+        } finally { this.free(to); }
+    }
+    dispose() { this.gl.getExtension('WEBGL_lose_context')?.loseContext(); }
+}
+
+let halves: Uint16Array | undefined;
+/** 16-bit linear values (0 to 65535 is 0 to 1) as half floats. */
+function halfTable() {
+    if (halves) return halves;
+    halves = new Uint16Array(65536);
+    const f = new Float32Array(1), bits = new Uint32Array(f.buffer);
+    for (let i = 0; i < 65536; i++) {
+        f[0] = i / 65535;
+        const e = (bits[0] >>> 23) - 112;
+        halves[i] = i === 0 ? 0 : e <= 0 ? ((bits[0] & 0x7fffff) | 0x800000) >> (14 - e) : (e << 10) | ((bits[0] & 0x7fffff) >> 13);
+    }
+    return halves;
+}

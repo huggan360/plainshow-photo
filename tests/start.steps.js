@@ -1,0 +1,1 @@
+const q = (s) => document.querySelector(s); if (!q('.pe-start') || q('.pe-panel')) throw Error('no start area'); return q('.pe-start').textContent + ' / ' + [...document.querySelectorAll('.pe-leaf')].map((e) => e.textContent).join(', ');

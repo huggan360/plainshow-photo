@@ -1,0 +1,483 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { MouseEvent, PointerEvent as Pointer, ReactNode } from 'react';
+import { exifOf, withExif } from '../core/exif.ts';
+import { isRaw } from '../core/raw.ts';
+import type { RawInfo } from '../core/raw.ts';
+import { COLORS, copy, DEFAULTS, empty, get, GROUPS, isAi, isEdited, merge, paste, pendingAi, same, set } from '../core/recipe.ts';
+import type { Clip, GroupId, Json, Mask, MaskKind, MaskPart, Recipe, Settings } from '../core/recipe.ts';
+import { MAX_MASKS, orientedSize, outputSize, Renderer, toSource } from '../core/render.ts';
+import type { Spot } from '../core/render.ts';
+import { FilePanel, Grip, Menubar, SettingsDialog, Shortcuts, SyncState, usePref } from './Chrome.tsx';
+import type { Menu } from './Chrome.tsx';
+import { Curve, Dialog, Histogram, Section, Slider, Wheel } from './controls.tsx';
+import type { Bitmap, Host, Photo, Place, SaveAs } from './host.ts';
+import { Offline } from '../core/sync.ts';
+import { t } from './i18n.ts';
+import { LOOKS } from './presets.ts';
+import type { Preset } from './presets.ts';
+import { finished, open, packMask, paint, Thumbnails, unpackMask } from './images.ts';
+import type { Stroke } from './images.ts';
+
+type Tool = 'edit' | 'crop' | 'heal' | 'mask';
+type Job = { id: string; text: string; part: number; stop: () => void };
+const uid = () => crypto.randomUUID().slice(0, 13);
+const GROUP_NAMES: Record<GroupId, string> = { profile: 'Profile', whiteBalance: 'White balance', light: 'Light', presence: 'Presence', curve: 'Tone curve', mixer: 'Color mixer', grading: 'Color grading', detail: 'Detail', lens: 'Lens', effects: 'Effects', geometry: 'Crop and geometry', healing: 'Healing', aiMasks: 'AI masks (found again in each photo)', manualMasks: 'Brush and gradient masks' };
+const MASKS: { kind: MaskKind; name: string; icon: string }[] = [
+    { kind: 'subject', name: 'Subject', icon: 'bx-user' }, { kind: 'sky', name: 'Sky', icon: 'bx-cloud' }, { kind: 'background', name: 'Background', icon: 'bx-landscape' }, { kind: 'object', name: 'Object', icon: 'bx-pointer' },
+    { kind: 'brush', name: 'Brush', icon: 'bx-brush' }, { kind: 'linear', name: 'Linear gradient', icon: 'bx-move-vertical' }, { kind: 'radial', name: 'Radial gradient', icon: 'bx-circle' }, { kind: 'color', name: 'Color range', icon: 'bx-palette' }, { kind: 'luminance', name: 'Luminance range', icon: 'bx-sun' }];
+const RATIOS: [string, number | null][] = [['Free', null], ['Original', 0], ['1:1', 1], ['4:5', 4 / 5], ['3:2', 3 / 2], ['16:9', 16 / 9]];
+const SWATCH: Record<string, string> = { red: '#e0483e', orange: '#e8873a', yellow: '#e3c53c', green: '#58ab52', aqua: '#45b7b0', blue: '#4a7fdc', purple: '#8a5fd6', magenta: '#d054a8' };
+/** Where each color sits on the wheel; the same places as in the shader. */
+const HUES: Record<string, number> = { red: 0, orange: 30, yellow: 60, green: 120, aqua: 180, blue: 240, purple: 280, magenta: 320 };
+const RAINBOW = `linear-gradient(90deg,${[180, 240, 300, 0, 60, 120, 180].map((h) => `hsl(${h} 65% 52%)`).join()})`, VIVID = 'linear-gradient(90deg,#8a8a86,#a08a7a,#c9803f,#e0483e)', WHEEL = `linear-gradient(90deg,${[0, 60, 120, 180, 240, 300, 360].map((h) => `hsl(${h} 65% 52%)`).join()})`;
+/** A mixer slider's track: where that color goes when it is dragged. */
+const mixTrack = (color: string, what: string) => { const h = HUES[color]; return `linear-gradient(90deg,${{ hue: `hsl(${h - 30} 68% 52%),hsl(${h} 68% 52%),hsl(${h + 30} 68% 52%)`, sat: `hsl(${h} 0% 48%),hsl(${h} 45% 50%),hsl(${h} 90% 52%)`, lum: `hsl(${h} 60% 14%),hsl(${h} 65% 50%),hsl(${h} 75% 86%)` }[what]})`; };
+/** The whole photo or one mask: the same sections edit both. */
+type Scope = { mask: boolean; get: (key: string) => Json; put: (values: Settings, done?: boolean) => void; touched: (...prefixes: string[]) => boolean; reset: (...prefixes: string[]) => () => void };
+const bare = (key: string) => (/^(curve|mixer|grade)\./.test(key) ? key : key.split('.').pop()!);
+
+/** The largest crop inside the wanted one whose corners all lie in the picture. */
+function fitCrop(recipe: Recipe, w: number, h: number): Recipe {
+    const c = get(recipe, 'geometry.crop') as number[];
+    const at = (k: number) => set(recipe, { 'geometry.crop': [c[0] + c[2] * (1 - k) / 2, c[1] + c[3] * (1 - k) / 2, c[2] * k, c[3] * k] });
+    const inside = (r: Recipe) => [[0, 0], [1, 0], [0, 1], [1, 1], [.5, 0], [.5, 1], [0, .5], [1, .5]].every(([u, v]) => toSource(r, w, h, u, v).every((n) => n > -1e-4 && n < 1.0001));
+    if (inside(recipe)) return recipe;
+    let low = 0, high = 1;
+    for (let i = 0; i < 18; i++) { const k = (low + high) / 2; if (inside(at(k))) low = k; else high = k; }
+    return at(Math.max(.02, low));
+}
+
+export default function Editor({ host, start, album, opened = 0, viewer: look = false }: { host: Host; start?: string; album?: string; /** Raise to load the list again and go to `start`. */ opened?: number; /** The photo was opened to look at. */ viewer?: boolean }) {
+    const [photos, setPhotos] = useState<Photo[]>([]), [current, setCurrent] = useState<string | null>(null), [selected, setSelected] = useState<Set<string>>(new Set());
+    const [recipe, setRecipe] = useState<Recipe>(empty), [ready, setReady] = useState(false), [error, setError] = useState(''), [info, setInfo] = useState<RawInfo | null>(null);
+    const [tool, setTool] = useState<Tool>('edit'), [mask, setMask] = useState<string | null>(null), [overlay, setOverlay] = useState(true), [placing, setPlacing] = useState<{ kind: MaskKind; mode: MaskPart['mode']; mask: string | null } | null>(null);
+    const [brush, setBrush] = useState({ size: .12, soft: .6, erase: false }), [heal, setHeal] = useState({ r: .03, clone: false }), [ratio, setRatio] = useState<number | null>(null);
+    const [before, setBefore] = useState(false), [zoom, setZoom] = useState(1), [pan, setPan] = useState([0, 0]), [box, setBox] = useState([800, 600]);
+    const [histogram, setHistogram] = useState<ImageData | null>(null), [thumbs, setThumbs] = useState<Record<string, string>>({}), [edited, setEdited] = useState<Set<string>>(new Set());
+    const [saved, setSaved] = useState<'saved' | 'saving' | 'queued'>('saved'), [jobs, setJobs] = useState<Job[]>([]), [note, setNote] = useState(''), [clip, setClip] = useState<Clip | null>(null), [hasClip, setHasClip] = useState(false);
+    const [dialog, setDialog] = useState<'copy' | 'save' | 'reset' | 'preset' | 'settings' | 'keys' | null>(null), [own, setOwn] = useState<Preset[]>([]), [peek, setPeek] = useState<Clip | null>(null), [menu, setMenu] = useState<{ x: number; y: number } | null>(null), [channel, setChannel] = useState('rgb'), [color, setColor] = useState<string>('orange'), [cursor, setCursor] = useState<[number, number] | null>(null);
+    const [savedAt, setSavedAt] = useState<number | null>(null), [reached, setReached] = useState(true), [only, setOnly] = useState(false), [quiet, setQuiet] = useState(false), [full, setFull] = useState(false), [side, setSide] = usePref<Place | ''>('side', 'local'), [sideWidth, setSideWidth] = usePref<number>('side-width', 250), [panel, setPanel] = usePref<boolean>('panel', true), [panelWidth, setPanelWidth] = usePref<number>('panel-width', 300), [filmstrip, setFilmstrip] = usePref<boolean>('strip', true), [looking, setLooking] = usePref<boolean>('looking', true), [naming, setNaming] = useState<string | null>(null);
+    const canvas = useRef<HTMLCanvasElement>(null), stage = useRef<HTMLDivElement>(null), renderer = useRef<Renderer | null>(null), live = useRef(recipe), bitmaps = useRef(new Map<string, Bitmap>());
+    const history = useRef<{ list: Recipe[]; at: number }>({ list: [empty()], at: 0 }), timer = useRef<ReturnType<typeof setTimeout>>(undefined), dirty = useRef<{ photo: Photo; recipe: Recipe } | null>(null), drag = useRef<{ from: [number, number]; id: string; part: string; start: number[]; grip: string } | null>(null), loading = useRef(0);
+    const strip = useMemo(() => new Thumbnails(host), [host]), photo = photos.find((p) => p.id === current) ?? null;
+    live.current = recipe;
+
+    const say = useCallback((text: string) => { setNote(text); setTimeout(() => setNote((now) => (now === text ? '' : now)), 4000); }, []);
+    const oops = useCallback((e: unknown) => setError(t(e instanceof Error ? e.message : String(e))), []);
+    const shapes = useCallback((part: MaskPart): Bitmap | null => {
+        if (part.kind !== 'brush') return bitmaps.current.get(part.id) ?? null;
+        const strokes = (part.shape.strokes ?? []) as unknown as Stroke[], version = JSON.stringify(strokes), old = bitmaps.current.get(part.id);
+        if (old?.version === version) return old;
+        const [w, h] = renderer.current?.size ?? [1, 1], made = { ...paint(strokes, w / h), version }; bitmaps.current.set(part.id, made); return made;
+    }, []);
+
+    // ---- finishing: photos edited without being open get their AI masks and preview here, one at a time
+    const later = useRef<{ list: Photo[]; busy: boolean }>({ list: [], busy: false }), openId = useRef<string | null>(null); openId.current = current;
+    const finish = useCallback(async (more: Photo[]) => {
+        const q = later.current; for (const p of more) if (!q.list.some((x) => x.id === p.id)) q.list.push(p);
+        if (q.busy || !q.list.length) return; q.busy = true; const id = 'finish', stop = new AbortController(); let r: Renderer | null = null, n = 0;
+        const step = (text: string, inner = 0) => setJobs((all) => [...all.filter((j) => j.id !== id), { id, text, part: (n + inner) / (n + q.list.length + 1), stop: () => { stop.abort(); q.list = []; } }]);
+        try { while (q.list.length && !stop.signal.aborted) {
+            const p = q.list.shift()!; if (p.id === openId.current) continue; const label = t('Finishing {name}', { name: p.name }); step(label);
+            let edit = await host.loadEdit(p) ?? empty(); const todo = host.segment ? pendingAi(edit, p.version) : []; if (!todo.length && !host.savePreview) { n++; continue; }
+            r ??= new Renderer(new OffscreenCanvas(1, 1)); r.load((await open(await host.bytes(p), p, false, r.maxSize)).source); const found = new Map<string, Bitmap>(), [w, h] = r.size;
+            for (const ai of todo) {
+                const part = edit.masks[ai.mask]?.parts.find((x) => x.id === ai.part); if (!part) continue;
+                const made = await host.segment!(ai.kind, await createImageBitmap(r.pixels(empty(), { max: 1536 })), (part.shape.point as [number, number]) ?? null, (v, text) => step(label + ', ' + text.toLowerCase(), v * .9), stop.signal);
+                found.set(ai.part, { ...made, version: p.version }); await host.saveMask(p, ai.part, await packMask(made));
+            }
+            if (todo.length) { // whatever changed meanwhile stays
+                edit = await host.loadEdit(p) ?? empty(); edit = { ...edit, masks: Object.fromEntries(Object.entries(edit.masks).map(([k, m]) => [k, { ...m, parts: m.parts.map((x) => (found.has(x.id) ? { ...x, computedFor: p.version } : x)) }])) }; await host.saveEdit(p, edit);
+            }
+            for (const x of Object.values(edit.masks).flatMap((m) => m.parts)) if (isAi(x.kind) && x.computedFor === p.version && !found.has(x.id)) { const file = await host.loadMask(p, x.id).catch(() => null); if (file) found.set(x.id, { ...await unpackMask(file), version: p.version }); }
+            const parts = (x: MaskPart): Bitmap | null => (x.kind === 'brush' ? { ...paint((x.shape.strokes ?? []) as unknown as Stroke[], w / h), version: x.id } : found.get(x.id) ?? null);
+            if (host.savePreview) await host.savePreview(p, ...await finished(r, edit, parts));
+            const url = await strip.draw(p, edit, parts); if (url) setThumbs((m) => ({ ...m, [p.id]: url })); n++;
+        } } catch (e) { if (!stop.signal.aborted && !(e instanceof Offline)) oops(e); } finally { r?.dispose(); q.busy = false; setJobs((all) => all.filter((j) => j.id !== id)); }
+        if (q.list.length && !stop.signal.aborted) void finish([]);
+    }, [host, strip]);
+
+    // ---- saving: a moment after the last change, and at once when leaving a photo
+    const looks = useRef<ReturnType<typeof setTimeout>>(undefined);
+    const flush = useCallback(async (leaving = false) => {
+        clearTimeout(timer.current);
+        const work = dirty.current; if (!work) return; dirty.current = null; setSaved('saving');
+        try { const state = await host.saveEdit(work.photo, work.recipe); if (!dirty.current) { setSaved(state); setSavedAt(Date.now()); } }
+        catch (e) { dirty.current ??= work; setSaved('queued'); oops(e); }
+        setEdited((s) => { const next = new Set(s); if (isEdited(work.recipe)) next.add(work.photo.id); else next.delete(work.photo.id); return next; });
+        if (host.savePreview && renderer.current && openId.current === work.photo.id && !dirty.current) { const turn = loading.current; clearTimeout(looks.current); looks.current = setTimeout(() => { void (async () => { if (turn === loading.current && renderer.current && !dirty.current) await host.savePreview!(work.photo, ...await finished(renderer.current, live.current, shapes)); })().catch(() => undefined); }, leaving ? 0 : 1500); }
+        const url = await strip.draw(work.photo, work.recipe, shapes); if (url) setThumbs((all) => { if (all[work.photo.id]) URL.revokeObjectURL(all[work.photo.id]); return { ...all, [work.photo.id]: url }; });
+    }, [host, strip, shapes, oops]);
+    const openReady = useRef(false);
+    const change = useCallback((next: Recipe, done = true) => {
+        if (!openReady.current) return; // what is on screen still belongs to the photo before
+        live.current = next; setRecipe(next);
+        if (photo) { dirty.current = { photo, recipe: next }; setSaved('saving'); clearTimeout(timer.current); timer.current = setTimeout(() => void flush(), 700); }
+        const h = history.current;
+        if (done && !same(h.list[h.at], next)) { h.list = [...h.list.slice(0, h.at + 1), next].slice(-200); h.at = h.list.length - 1; }
+    }, [photo, flush]);
+    const put = (values: Settings, done = true) => change(set(live.current, values), done);
+    const step = (by: number) => { const h = history.current, at = h.at + by; if (at < 0 || at >= h.list.length) return; h.at = at; change(h.list[at], false); };
+
+    // ---- opening
+    const lastOpened = useRef(-1);
+    useEffect(() => { host.photos().then(async (list) => {
+        setPhotos(list); const stay = lastOpened.current === opened && list.some((p) => p.id === openId.current); lastOpened.current = opened; const first = stay ? undefined : list.find((p) => p.id === start) ?? list[0]; if (first && first.id !== current) { await flush(); setCurrent(first.id); setSelected(new Set([first.id])); }
+        for (const p of list) { const r = await host.loadEdit(p).catch(() => null); if (r && isEdited(r)) setEdited((s) => new Set(s).add(p.id)); const url = await strip.draw(p, r); if (url) setThumbs((all) => (all[p.id] ? all : { ...all, [p.id]: url })); }
+    }).catch(oops); }, [host, opened]);
+    useEffect(() => { setOnly(look && looking); setQuiet(true); if (look && looking) setTool('edit'); }, [opened]);
+    useEffect(() => { const f = () => setFull(!!document.fullscreenElement); document.addEventListener('fullscreenchange', f); return () => document.removeEventListener('fullscreenchange', f); }, []);
+    useEffect(() => { if (host.files) document.title = photo ? photo.name + ' - PlainShow Photo' : 'PlainShow Photo'; }, [host, photo?.name]);
+    useEffect(() => () => strip.dispose(), [strip]);
+    useEffect(() => { const go = () => void flush(true); addEventListener('pagehide', go); return () => { removeEventListener('pagehide', go); go(); }; }, [flush]);
+    // Only when the editor goes away: signing in to Cloud also changes the host, with a photo still open.
+    useEffect(() => () => { loading.current++; renderer.current?.dispose(); renderer.current = null; }, []);
+    useEffect(() => {
+        if (!photo) return; const turn = ++loading.current; setReady(false); setError(''); setMask(null); setPlacing(null); setZoom(1); setPan([0, 0]); arrivals.current = []; openReady.current = false;
+        (async () => {
+            renderer.current ??= new Renderer(canvas.current!);
+            const [bytes, stored] = await Promise.all([host.bytes(photo), host.loadEdit(photo)]); if (turn !== loading.current) return;
+            if (turn !== loading.current || !renderer.current) return; const { source, info } = await open(bytes, photo, false, renderer.current.maxSize); if (turn !== loading.current) return;
+            const r = stored ?? empty();
+            await Promise.all(Object.values(r.masks).flatMap((m) => m.parts).filter((p) => isAi(p.kind) && p.computedFor === photo.version && !bitmaps.current.has(p.id)).map(async (p) => { const file = await host.loadMask(photo, p.id).catch(() => null); if (file) bitmaps.current.set(p.id, { ...await unpackMask(file), version: photo.version }); }));
+            if (turn !== loading.current) return; renderer.current.load(source); history.current = { list: [r], at: 0 }; live.current = r; setRecipe(r); setInfo(info); setReady(true); setSaved('saved'); openReady.current = true; take();
+        })().catch((e) => { if (turn === loading.current) oops(e); });
+    }, [photo?.id, photo?.version]);
+    const choose = async (id: string) => { const left = photo; clearTimeout(looks.current); const unfinished = host.savePreview && left && history.current.at > 0; await flush(true); setCurrent(id); if (unfinished) setTimeout(() => void finish([left!]), 1200); };
+
+    // ---- edits from other devices show up while you look, and join what you are doing
+    const arrivals = useRef<[Recipe, Recipe][]>([]), take = useCallback(() => {
+        for (const [before, after] of arrivals.current.splice(0)) {
+            const mine = live.current, next = merge(before, mine, after); if (same(next, mine)) continue;
+            live.current = next; setRecipe(next); if (dirty.current) dirty.current.recipe = next;
+            const h = history.current; h.list[h.at] = next;
+        }
+    }, []);
+    const ids = photos.map((p) => p.id).join();
+    useEffect(() => { if (!host.watch || !ids) return; return host.watch(ids.split(','), (id, before, after) => {
+        setEdited((s) => { const next = new Set(s); if (isEdited(after)) next.add(id); else next.delete(id); return next; });
+        const p = photos.find((x) => x.id === id); if (!p) return; void strip.draw(p, after, shapes).then((url) => { if (url) setThumbs((all) => ({ ...all, [id]: url })); });
+        if (id !== openId.current) return;
+        void Promise.all(Object.values(after.masks).flatMap((m) => m.parts).filter((x) => isAi(x.kind) && x.computedFor === p.version && !bitmaps.current.has(x.id)).map(async (x) => { const file = await host.loadMask(p, x.id).catch(() => null); if (file) bitmaps.current.set(x.id, { ...await unpackMask(file), version: p.version }); }))
+            .then(() => { if (id === openId.current) { setSavedAt(Date.now()); arrivals.current.push([before, after]); if (!drag.current && openReady.current) take(); } });
+    }, (n, there) => { setReached(there); setSaved((now) => { if (now === 'queued' && !n) setSavedAt(Date.now()); return now === 'saving' ? now : n ? 'queued' : 'saved'; }); }); }, [host, ids]);
+
+    // ---- drawing
+    useEffect(() => { const o = new ResizeObserver(([e]) => setBox([e.contentRect.width, e.contentRect.height])); if (stage.current) o.observe(stage.current); return () => o.disconnect(); }, []);
+    const size = renderer.current?.size ?? [3, 2], shown = before ? empty() : peek ? paste(recipe, peek, uid) : recipe, uncropped = tool === 'crop' && !before;
+    const [pw, ph] = uncropped ? orientedSize(shown, ...size as [number, number]) : outputSize(shown, ...size as [number, number]);
+    const fit = Math.min((box[0] - 48) / pw, (box[1] - 48) / ph), scale = Math.max(.01, fit * zoom), cw = pw * scale, ch = ph * scale;
+    useEffect(() => {
+        if (!ready || !renderer.current) return;
+        const frame = requestAnimationFrame(() => { try {
+            const c = canvas.current!, dpr = Math.min(devicePixelRatio, pw / cw), w = Math.max(1, Math.round(cw * dpr)), h = Math.max(1, Math.round(ch * dpr));
+            if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+            renderer.current!.render(shown, { bitmaps: shapes, uncropped, overlay: tool === 'mask' && overlay && !before ? mask : null });
+        } catch (e) { oops(e); } });
+        return () => cancelAnimationFrame(frame);
+    }, [ready, recipe, before, peek, tool, overlay, mask, cw, ch, jobs]);
+    useEffect(() => { if (!ready) return; const wait = setTimeout(() => { try { setHistogram(renderer.current!.pixels(live.current, { max: 256, bitmaps: shapes })); } catch { /* the photo changed */ } }, 120); return () => clearTimeout(wait); }, [ready, recipe]);
+
+    // ---- AI masks: found per photo, remembered by the version they were found in
+    const segment = useCallback(async (part: MaskPart, maskId: string) => {
+        if (!host.segment || !photo || !renderer.current) return;
+        const stop = new AbortController(), id = part.id, turn = loading.current, step = (p: number, text: string) => setJobs((all) => all.map((j) => (j.id === id ? { ...j, part: p, text } : j)));
+        setJobs((all) => [...all.filter((j) => j.id !== id), { id, text: t('Preparing'), part: 0, stop: () => stop.abort() }]);
+        try {
+            const plain = renderer.current.pixels(empty(), { max: 1536 }), found = await host.segment(part.kind, await createImageBitmap(plain), (part.shape.point as [number, number]) ?? null, step, stop.signal);
+            if (turn !== loading.current || stop.signal.aborted) return;
+            bitmaps.current.set(id, { ...found, version: photo.version });
+            // Stored before the edit says it is there.
+            await host.saveMask(photo, id, await packMask(found)); if (turn !== loading.current) return;
+            const m = live.current.masks[maskId]; if (m) change({ ...live.current, masks: { ...live.current.masks, [maskId]: { ...m, parts: m.parts.map((p) => (p.id === id ? { ...p, computedFor: photo.version } : p)) } } });
+        } catch (e) { if (!stop.signal.aborted) oops(e); } finally { setJobs((all) => all.filter((j) => j.id !== id)); }
+    }, [host, photo, change, oops]);
+    const asked = useRef(new Set<string>());
+    useEffect(() => {
+        if (!ready || !host.segment || !photo) return;
+        for (const m of Object.values(recipe.masks)) for (const p of m.parts) { const key = p.id + photo.id + photo.version; if (isAi(p.kind) && (p.computedFor !== photo.version || !bitmaps.current.has(p.id)) && !asked.current.has(key)) { asked.current.add(key); void segment(p, m.id); } }
+    }, [ready, recipe.masks, photo, segment]);
+
+    // ---- masks
+    const list = Object.values(recipe.masks).sort((a, b) => a.order - b.order), active = mask ? recipe.masks[mask] : undefined;
+    const putMask = (next: Mask, done = true) => change({ ...live.current, masks: { ...live.current.masks, [next.id]: next } }, done);
+    const dropMask = (id: string) => { const masks = { ...live.current.masks }; delete masks[id]; change({ ...live.current, masks }); setMask(null); };
+    const addPart = (kind: MaskKind, mode: MaskPart['mode'], to: string | null, shape: Settings, done = true) => {
+        const part: MaskPart = { id: uid(), kind, mode, shape }, old = to ? live.current.masks[to] : undefined, id = old?.id ?? uid();
+        putMask(old ? { ...old, parts: [...old.parts, part] } : { id, name: t(MASKS.find((m) => m.kind === kind)!.name), visible: true, amount: 100, order: list.length ? list[list.length - 1].order + 1 : 0, settings: {}, parts: [part] }, done);
+        setMask(id); setOverlay(true); return { id, part: part.id };
+    };
+    const begin = (kind: MaskKind, mode: MaskPart['mode'] = 'add', to: string | null = null) => {
+        if (!to && list.length >= MAX_MASKS) { say(t('A photo can have up to {n} masks.', { n: MAX_MASKS })); return; }
+        if (['subject', 'sky', 'background'].includes(kind)) addPart(kind, mode, to, {}); else if (kind === 'luminance') addPart(kind, mode, to, { min: .6, max: 1, soft: .15 }); else setPlacing({ kind, mode, mask: to });
+    };
+
+    // ---- pointer on the picture
+    const at = (e: { clientX: number; clientY: number }): [number, number] => { const r = canvas.current!.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; };
+    const source = (p: [number, number]) => toSource(uncropped ? set(live.current, { 'geometry.crop': [0, 0, 1, 1] }) : live.current, size[0], size[1], ...p);
+    const setShape = (d: { id: string; part: string }, shape: Settings, done: boolean) => { const m = live.current.masks[d.id]; if (m) putMask({ ...m, parts: m.parts.map((p) => (p.id === d.part ? { ...p, shape } : p)) }, done); };
+    const down = (e: Pointer<HTMLElement>) => {
+        if (!ready || e.button > 1) return; const p = at(e), s = source(p); e.currentTarget.setPointerCapture(e.pointerId);
+        const painting = tool === 'mask' && !placing && active?.parts.at(-1)?.kind === 'brush';
+        if (e.button === 1 || (tool === 'edit') || (tool === 'mask' && !placing && !painting)) { drag.current = { from: [e.clientX, e.clientY], id: '', part: '', start: [...pan], grip: 'pan' }; return; }
+        if (tool === 'heal') { const spots = get(live.current, 'heal.spots') as unknown as Spot[], x = s[0] + heal.r * 2.6 * size[1] / size[0]; put({ 'heal.spots': [...spots, { x: s[0], y: s[1], sx: x < .97 ? x : s[0] * 2 - x, sy: s[1], r: heal.r, feather: .5, clone: heal.clone }] as unknown as Json }); return; }
+        if (tool !== 'mask') return;
+        if (painting || placing?.kind === 'brush') {
+            const stroke = { ...brush, points: [s] }; if (e.altKey) stroke.erase = true;
+            const to = painting ? { id: active!.id, part: active!.parts.at(-1)!.id } : addPart('brush', placing!.mode, placing!.mask, { strokes: [] }, false); setPlacing(null);
+            const m = live.current.masks[to.id], old = m.parts.find((q) => q.id === to.part)!.shape.strokes as Json[]; setShape(to, { strokes: [...old, stroke as unknown as Json] }, false); drag.current = { from: s, ...to, start: [], grip: 'brush' };
+        } else if (placing?.kind === 'object') { addPart('object', placing.mode, placing.mask, { point: s }); setPlacing(null); }
+        else if (placing?.kind === 'color') { const px = renderer.current!.pixels(empty(), { max: 800 }), i = (Math.min(px.height - 1, Math.max(0, Math.floor(s[1] * px.height))) * px.width + Math.min(px.width - 1, Math.max(0, Math.floor(s[0] * px.width)))) * 4; addPart('color', placing.mode, placing.mask, { r: px.data[i] / 255, g: px.data[i + 1] / 255, b: px.data[i + 2] / 255, range: .4 }); setPlacing(null); }
+        else if (placing) { const to = addPart(placing.kind, placing.mode, placing.mask, placing.kind === 'linear' ? { x0: s[0], y0: s[1], x1: s[0], y1: s[1] + .01 } : { x: s[0], y: s[1], rx: .01, ry: .01, feather: .5 }, false); drag.current = { from: s, ...to, start: [], grip: placing.kind }; setPlacing(null); }
+    };
+    const move = (e: Pointer<HTMLElement>) => {
+        const p = at(e); setCursor(p); const d = drag.current; if (!d) return;
+        if (d.grip === 'pan') { setPan([d.start[0] + e.clientX - d.from[0], d.start[1] + e.clientY - d.from[1]]); return; }
+        if (d.grip.startsWith('crop')) { moveCrop(d, p); return; }
+        const s = source(p), shape = live.current.masks[d.id]?.parts.find((q) => q.id === d.part)?.shape; if (!shape) return;
+        if (d.grip === 'linear') setShape(d, { ...shape, x1: s[0], y1: s[1] }, false);
+        if (d.grip === 'radial') setShape(d, { ...shape, rx: Math.max(.01, Math.abs(s[0] - d.from[0]) * size[0] / size[1]), ry: Math.max(.01, Math.abs(s[1] - d.from[1])) }, false);
+        if (d.grip === 'brush') { const all = shape.strokes as unknown as Stroke[], last = all[all.length - 1], q = last.points[last.points.length - 1]; if (Math.hypot(q[0] - s[0], q[1] - s[1]) > last.size * .08) setShape(d, { strokes: [...all.slice(0, -1), { ...last, points: [...last.points, s] }] as unknown as Json }, false); }
+    };
+    const up = () => { const d = drag.current; drag.current = null; if (d && d.grip !== 'pan') change(live.current, true); take(); };
+    // Two fingers zoom and move the picture; whatever the first one had started is taken back.
+    const fingers = useRef(new Map<number, [number, number]>()), pinch = useRef<{ apart: number; mid: [number, number]; zoom: number; pan: number[] } | null>(null);
+    const hand = () => { const [a, b] = [...fingers.current.values()]; return { apart: Math.max(20, Math.hypot(a[0] - b[0], a[1] - b[1])), mid: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] as [number, number] }; };
+    const pinchDown = (e: Pointer<HTMLElement>) => {
+        if (e.pointerType !== 'touch') return; fingers.current.set(e.pointerId, [e.clientX, e.clientY]); if (fingers.current.size !== 2) return;
+        e.stopPropagation(); const d = drag.current; drag.current = null; if (d && d.grip !== 'pan') change(history.current.list[history.current.at], false);
+        pinch.current = { ...hand(), zoom, pan: [...pan] };
+    };
+    const pinchMove = (e: Pointer<HTMLElement>) => {
+        if (!fingers.current.has(e.pointerId)) return; fingers.current.set(e.pointerId, [e.clientX, e.clientY]); const p = pinch.current; if (!p) return; e.stopPropagation(); if (fingers.current.size < 2) return;
+        const now = hand(), next = Math.min(12, Math.max(1, p.zoom * now.apart / p.apart)), k = next / p.zoom, r = stage.current!.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        setZoom(next); setPan(next === 1 ? [0, 0] : [now.mid[0] - cx - (p.mid[0] - cx - p.pan[0]) * k, now.mid[1] - cy - (p.mid[1] - cy - p.pan[1]) * k]);
+    };
+    const pinchUp = (e: Pointer<HTMLElement>) => { if (!fingers.current.delete(e.pointerId)) return; if (pinch.current) e.stopPropagation(); if (!fingers.current.size) pinch.current = null; };
+    const crop = get(recipe, 'geometry.crop') as number[];
+    const moveCrop = (d: { from: [number, number]; start: number[]; grip: string }, p: [number, number]) => {
+        let [x, y, w, h] = d.start; const dx = p[0] - d.from[0], dy = p[1] - d.from[1], g = d.grip.slice(5), clamp = (n: number, a: number, b: number) => Math.min(b, Math.max(a, n));
+        if (g === 'move') { x = clamp(x + dx, 0, 1 - w); y = clamp(y + dy, 0, 1 - h); } else {
+            const right = x + w, bottom = y + h; if (g.includes('w')) x = clamp(x + dx, 0, right - .03); if (g.includes('n')) y = clamp(y + dy, 0, bottom - .03);
+            w = g.includes('e') ? clamp(w + dx, .03, 1 - x) : right - x; h = g.includes('s') ? clamp(h + dy, .03, 1 - y) : bottom - y;
+            if (ratio !== null) { const want = (ratio || size[0] / size[1]) * ph / pw; if (w / h > want) { const n = h * want; if (g.includes('w')) x += w - n; w = n; } else { const n = w / want; if (g.includes('n')) y += h - n; h = n; } }
+        }
+        const next = set(live.current, { 'geometry.crop': [x, y, w, h] }); if (same(fitCrop(next, size[0], size[1]), next)) change(next, false);
+    };
+    const setRatioNow = (r: number | null) => { setRatio(r); if (r === null) return; const want = (r || size[0] / size[1]) * ph / pw, w = Math.min(1, want), h = w / want; change(fitCrop(set(live.current, { 'geometry.crop': [(1 - w) / 2, (1 - h) / 2, w, h] }), size[0], size[1])); };
+    const geometry = (values: Settings, done: boolean) => change(fitCrop(set(live.current, { ...values, ...(done || !same(crop, [0, 0, 1, 1]) ? {} : { 'geometry.crop': [0, 0, 1, 1] }) }), size[0], size[1]), done);
+    const turn = (by: number) => put({ 'geometry.turns': ((get(live.current, 'geometry.turns') as number) + by + 4) % 4, 'geometry.crop': [0, 0, 1, 1] });
+
+    // ---- copy, paste, bulk
+    let targets = photos.filter((p) => selected.has(p.id));
+    const apply = async (work: (r: Recipe) => Recipe, done: string) => {
+        for (let i = 0; i < 300 && photo && !openReady.current; i++) await new Promise((r) => setTimeout(r, 50));
+        await flush(); const all = targets.length ? targets : photo ? [photo] : []; let n = 0; const id = uid(), stop = { now: false }, touchedNow: Photo[] = [];
+        if (all.length > 1) setJobs((j) => [...j, { id, text: t('Applying edits'), part: 0, stop: () => { stop.now = true; } }]);
+        try { for (const p of all) {
+            if (stop.now) break;
+            if (p.id === photo?.id) change(work(live.current)); else { const next = work((await host.loadEdit(p)) ?? empty()); await host.saveEdit(p, next); setEdited((s) => { const e = new Set(s); if (isEdited(next)) e.add(p.id); else e.delete(p.id); return e; }); const url = await strip.draw(p, next); if (url) setThumbs((m) => ({ ...m, [p.id]: url })); }
+            n++; if (p.id !== photo?.id) touchedNow.push(p); setJobs((j) => j.map((x) => (x.id === id ? { ...x, part: n / all.length, text: t('Applying edits, {n} of {all}', { n, all: all.length }) } : x)));
+        } say(t(done, { n })); } catch (e) { oops(e); } finally { setJobs((j) => j.filter((x) => x.id !== id)); }
+        void finish(touchedNow);
+    };
+    const copied = useRef<string | null>(null);
+    const pasteNow = () => { if (!clip) { say(t('Copy edits from a photo first.')); return; } if (targets.length > 1) targets = targets.filter((p) => p.id !== copied.current); void apply((r) => paste(r, clip, uid), 'Edits pasted to {n} photos.'); };
+
+    // ---- presets: a copied set of edits with a name
+    useEffect(() => { host.presets().then(setOwn).catch(() => undefined); }, [host]);
+    const usePreset = (p: Preset) => { setPeek(null); void apply((r) => paste(r, p.clip, uid), 'Preset used on {n} photos.'); };
+    // Read again first, so a preset made on another device meanwhile is not lost.
+    const keepPresets = async (work: (all: Preset[]) => Preset[]) => { try { const next = work(await host.presets()); await host.savePresets(next); setOwn(next); } catch (e) { oops(e); } };
+
+    // ---- saving the finished picture
+    const save = async (as: SaveAs, quality: number, longest: number) => {
+        if (!photo) return; const id = uid(), step = (part: number, text: string) => setJobs((j) => [...j.filter((x) => x.id !== id), { id, part, text, stop: () => undefined }]);
+        setDialog(null); await flush(true); let big: Renderer | null = null;
+        try {
+            step(.1, t('Opening the original')); big = new Renderer(new OffscreenCanvas(1, 1)); const bytes = await host.bytes(photo), { source } = await open(bytes, photo, true, big.maxSize);
+            step(.5, t('Developing')); big.load(source); const px = big.pixels(live.current, { bitmaps: shapes, max: longest || undefined }); step(.8, t('Saving'));
+            const c = new OffscreenCanvas(px.width, px.height); c.getContext('2d')!.putImageData(px, 0, 0); let file = await c.convertToBlob({ type: as.type, quality }); if (as.type === 'image/jpeg') file = new Blob([withExif(new Uint8Array(await file.arrayBuffer()), exifOf(bytes)) as BlobPart], { type: as.type });
+            await host.save(photo, file, as); say(t('Saved {name}.', { name: as.name }));
+            // The edits are part of the file now; drawing them again would apply them twice.
+            if (as.where === 'replace') { change(empty()); await flush(); bitmaps.current.clear(); setPhotos(await host.photos()); }
+        } catch (e) { oops(e); } finally { big?.dispose(); setJobs((j) => j.filter((x) => x.id !== id)); }
+    };
+
+    const viewer = async () => { try { await host.asViewer!(); say(t('Pictures now open here.')); } catch (e) { oops(e); } };
+
+    // ---- keyboard, as in Lightroom
+    const keys = useRef<(e: KeyboardEvent) => void>(undefined);
+    keys.current = (e) => {
+        if (dialog || (e.target instanceof HTMLInputElement && e.target.type !== 'range') || e.target instanceof HTMLSelectElement) return; const k = e.key.toLowerCase(), ctrl = e.ctrlKey || e.metaKey;
+        const go = (by: number) => { const i = photos.findIndex((p) => p.id === current) + by; if (photos[i]) { setSelected(new Set([photos[i].id])); void choose(photos[i].id); } };
+        const act: (() => void) | undefined = ctrl ? { o: host.open && (() => void openMore()), ',': () => setDialog('settings'), c: () => setDialog('copy'), v: pasteNow, z: () => step(e.shiftKey ? 1 : -1), y: () => step(1), a: () => setSelected(new Set(photos.map((p) => p.id))), s: () => setDialog('save'), e: () => setDialog('save') }[k]
+            : { arrowright: () => go(1), arrowleft: () => go(-1), r: () => use(tool === 'crop' ? 'edit' : 'crop'), q: () => use('heal'), w: () => use('mask'), e: () => use('edit'), v: () => (only ? use('edit') : lookOnly()), f: fullScreen, o: () => setOverlay(!overlay), '\\': () => setBefore(!before), z: actual, '[': () => setBrush({ ...brush, size: Math.max(.01, brush.size * .85) }), ']': () => setBrush({ ...brush, size: Math.min(.6, brush.size * 1.18) }), escape: () => { if (full) fullScreen(); else if (placing) setPlacing(null); else setTool('edit'); }, delete: () => { if (tool === 'mask' && mask) dropMask(mask); } }[k];
+        if (act) { e.preventDefault(); setMenu(null); act(); }
+    };
+    useEffect(() => { const f = (e: KeyboardEvent) => keys.current?.(e); addEventListener('keydown', f); return () => removeEventListener('keydown', f); }, []);
+    const pick = (e: MouseEvent, p: Photo) => {
+        if (e.ctrlKey || e.metaKey) { setSelected((s) => { const next = new Set(s); if (next.has(p.id) && next.size > 1) next.delete(p.id); else next.add(p.id); return next; }); return; }
+        if (e.shiftKey && current) { const a = photos.findIndex((x) => x.id === current), b = photos.indexOf(p); setSelected(new Set(photos.slice(Math.min(a, b), Math.max(a, b) + 1).map((x) => x.id))); return; }
+        setSelected(new Set([p.id])); if (p.id !== current) void choose(p.id);
+    };
+
+    const use = (next: Tool) => { setOnly(false); setPanel(true); setTool(next); }, lookOnly = () => { setOnly(true); setQuiet(true); setTool('edit'); setPlacing(null); };
+    const fullScreen = () => void (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(oops);
+    const actual = () => { setZoom(zoom === 1 ? 1 / fit : 1); setPan([0, 0]); }, near = (by: number) => { const p = photos[photos.findIndex((x) => x.id === current) + by]; if (p) { setSelected(new Set([p.id])); void choose(p.id); } }, index = photos.findIndex((p) => p.id === current);
+    const openMore = (folder = false) => flush(true).then(() => host.open!(folder)).then(() => host.photos()).then((all) => { setPhotos(all); const next = all.find((p) => !photos.some((q) => q.id === p.id)); if (next) { setSelected(new Set([next.id])); void choose(next.id); } }).catch(oops);
+    const folded = only && quiet ? '' : side, showSide = (next: Place) => { setQuiet(false); setSide(folded === next ? '' : next); };
+    const S = (key: string, label: string, more: Partial<Parameters<typeof Slider>[0]> = {}) => <Slider key={key} label={t(label)} value={get(recipe, key) as number} base={DEFAULTS[key] as number} {...more} onChange={(v, done) => (/^(geometry|lens\.distortion)/.test(key) ? geometry({ [key]: v }, done) : put({ [key]: v }, done))} />;
+    const touched = (...prefixes: string[]) => Object.keys(recipe.settings).some((k) => prefixes.some((p) => k.startsWith(p)));
+    const reset = (...prefixes: string[]) => () => put(Object.fromEntries(Object.keys(recipe.settings).filter((k) => prefixes.some((p) => k.startsWith(p))).map((k) => [k, DEFAULTS[k]])));
+    const T = (icon: string, label: string, act: () => void, on = false, off = false) => <button type="button" className={`pe-tool${on ? ' is-active' : ''}`} title={t(label)} aria-label={t(label)} aria-pressed={on} disabled={off} onClick={act}><i className={`bx ${icon}`} /></button>;
+    const whole: Scope = { mask: false, get: (key) => get(recipe, key), put, touched, reset };
+    const inMask = (m: Mask): Scope => {
+        const now = () => live.current.masks[m.id]?.settings ?? {}, write = (settings: Settings, done = true) => { const at = live.current.masks[m.id]; if (at) putMask({ ...at, settings }, done); };
+        const mine = (prefixes: string[]) => (k: string) => prefixes.some((p) => (/^(curve|mixer|grade)\./.test(p) ? k.startsWith(p) : k === bare(p)));
+        const usual = (key: string): Json => (/^(curve|mixer|grade)\./.test(key) ? DEFAULTS[key] : 0);
+        return { mask: true, get: (key) => m.settings[bare(key)] ?? usual(key),
+            put: (values, done) => { const next = { ...now() }; for (const [key, v] of Object.entries(values)) { if (same(v, usual(key))) delete next[bare(key)]; else { next[bare(key)] = v; if (overlay) setOverlay(false); } } write(next, done); },
+            touched: (...prefixes) => Object.keys(m.settings).some(mine(prefixes)), reset: (...prefixes) => () => { const is = mine(prefixes); write(Object.fromEntries(Object.entries(now()).filter(([k]) => !is(k)))); } };
+    };
+    const sections = (x: Scope) => {
+        const L = (key: string, label: string, more: Partial<Parameters<typeof Slider>[0]> = {}) => <Slider key={key} label={t(label)} value={x.get(key) as number} base={x.mask && !/^(curve|mixer|grade)\./.test(key) ? 0 : DEFAULTS[key] as number ?? 0} {...more} onChange={(v, done) => x.put({ [key]: v }, done)} />;
+        const part = (name: string, keys: string[], body: ReactNode, open = false) => <Section key={name} title={t(name)} open={open} edited={x.touched(...keys)} onReset={x.reset(...keys)}>{body}</Section>;
+        const light = ['light.exposure', 'light.contrast', 'light.highlights', 'light.shadows', 'light.whites', 'light.blacks'], both = x.mask ? {} : { min: 0 };
+        const colors = x.mask ? ['wb.temp', 'wb.tint', 'presence.vibrance', 'presence.saturation', 'hue', 'tintHue', 'tintSat'] : ['wb.', 'profile', 'presence.vib', 'presence.sat'];
+        const detail = x.mask ? ['detail.sharpen', 'detail.noise', 'detail.colorNoise', 'lens.defringe'] : ['detail.'];
+        return <>
+            {part('Light', light, <>{L('light.exposure', 'Exposure', { min: x.mask ? -4 : -5, max: x.mask ? 4 : 5, step: .05 })}{L('light.contrast', 'Contrast')}{L('light.highlights', 'Highlights')}{L('light.shadows', 'Shadows')}{L('light.whites', 'Whites')}{L('light.blacks', 'Blacks')}</>, true)}
+            {part('Color', colors, <>{!x.mask && <div className="pe-tabs">{['color', 'mono'].map((p) => <button type="button" key={p} aria-pressed={x.get('profile') === p} onClick={() => x.put({ profile: p })}>{p === 'color' ? t('Color') : t('Black and white')}</button>)}</div>}
+                {L('wb.temp', 'Temperature', { track: 'linear-gradient(90deg,#4a7fdc,#8a8a86,#e3b53c)' })}{L('wb.tint', 'Tint', { track: 'linear-gradient(90deg,#58ab52,#8a8a86,#d054a8)' })}{x.mask && L('hue', 'Hue', { track: RAINBOW })}{L('presence.vibrance', 'Vibrance', { track: VIVID })}{L('presence.saturation', 'Saturation', { track: VIVID })}
+                {x.mask && <><p className="pe-sub">{t('Color over the mask')}</p>{L('tintHue', 'Color', { min: 0, max: 360, track: WHEEL })}{L('tintSat', 'Strength', { min: 0, track: `linear-gradient(90deg,#8a8a86,hsl(${x.get('tintHue') as number} 75% 52%))` })}</>}</>, true)}
+            {part('Presence', ['presence.texture', 'presence.clarity', 'presence.dehaze'], <>{L('presence.texture', 'Texture')}{L('presence.clarity', 'Clarity')}{L('presence.dehaze', 'Dehaze')}</>)}
+            {part('Tone curve', ['curve.'], <><div className="pe-tabs">{['rgb', 'red', 'green', 'blue'].map((c) => <button type="button" key={c} aria-pressed={channel === c} onClick={() => setChannel(c)}>{c === 'rgb' ? 'RGB' : t(c[0].toUpperCase() + c.slice(1))}</button>)}</div><Curve points={x.get(`curve.${channel}`) as number[][]} color={channel === 'rgb' ? 'var(--ps-text)' : SWATCH[channel]} onChange={(p, done) => x.put({ [`curve.${channel}`]: p }, done)} /></>)}
+            {part('Color mixer', ['mixer.'], <><div className="pe-swatches">{COLORS.map((c) => <button type="button" key={c} title={t(c[0].toUpperCase() + c.slice(1))} aria-label={t(c[0].toUpperCase() + c.slice(1))} aria-pressed={color === c} style={{ background: SWATCH[c] }} onClick={() => setColor(c)}>{x.touched(`mixer.${c}.`) && <span className="pe-dot" />}</button>)}</div>{L(`mixer.${color}.hue`, 'Hue', { track: mixTrack(color, 'hue') })}{L(`mixer.${color}.sat`, 'Saturation', { track: mixTrack(color, 'sat') })}{L(`mixer.${color}.lum`, 'Luminance', { track: mixTrack(color, 'lum') })}</>)}
+            {part('Color grading', ['grade.'], <><div className="pe-wheels">{[['shadows', 'Shadows'], ['midtones', 'Midtones'], ['highlights', 'Highlights'], ['global', 'Global']].map(([k, name]) => <Wheel key={k} label={t(name)} hue={x.get(`grade.${k}.hue`) as number} sat={x.get(`grade.${k}.sat`) as number} onChange={(hue, sat, done) => x.put({ [`grade.${k}.hue`]: hue, [`grade.${k}.sat`]: sat }, done)} />)}</div>{L('grade.shadows.lum', 'Shadow light')}{L('grade.midtones.lum', 'Midtone light')}{L('grade.highlights.lum', 'Highlight light')}{L('grade.blending', 'Blending', { min: 0 })}{L('grade.balance', 'Balance')}</>)}
+            {part('Detail', detail, <>{L('detail.sharpen', 'Sharpening', x.mask ? {} : { min: 0, max: 150 })}{!x.mask && <>{L('detail.radius', 'Radius', { min: .5, max: 3, step: .1 })}{L('detail.masking', 'Masking', { min: 0 })}</>}{L('detail.noise', 'Noise reduction', both)}{L('detail.colorNoise', 'Color noise', both)}{x.mask && L('lens.defringe', 'Defringe')}</>)}
+        </>;
+    };
+    const kindOf = (kind?: MaskKind) => MASKS.find((k) => k.kind === kind), copyMask = (m: Mask, invert: boolean) => {
+        if (list.length >= MAX_MASKS) { say(t('A photo can have up to {n} masks.', { n: MAX_MASKS })); return; }
+        const id = uid(), parts = m.parts.map((p) => { const next = { ...p, id: uid() }, found = bitmaps.current.get(p.id); if (found && isAi(p.kind) && photo) { bitmaps.current.set(next.id, found); void packMask(found).then((file) => host.saveMask(photo, next.id, file)).catch(oops); } return next; });
+        // Inverting several parts together takes a part of its own: everything, with each part doing the opposite.
+        const flipped: MaskPart[] = parts.length === 1 ? [{ ...parts[0], invert: !parts[0].invert }] : [{ id: uid(), kind: 'luminance', mode: 'add', shape: { min: 0, max: 1, soft: 1 } }, ...parts.map((p, i): MaskPart => (i === 0 || p.mode === 'add' ? { ...p, mode: 'subtract' } : p.mode === 'subtract' ? { ...p, mode: 'add' } : { ...p, mode: 'add', invert: !p.invert }))];
+        putMask({ ...m, id, name: m.name + (invert ? ' ' + t('inverted') : ' 2'), order: list[list.length - 1].order + 1, parts: invert ? flipped : parts, settings: invert ? {} : { ...m.settings } }); setMask(id); setOverlay(invert);
+    };
+    const raw = photo && isRaw(photo.name, photo.mime), spots = get(recipe, 'heal.spots') as unknown as Spot[], waiting = photo && !host.segment ? pendingAi(recipe, photo.version).length : 0;
+
+    const none = !photo || !ready, menus: Menu[] = [
+        { name: 'File', items: [
+            ...(host.open ? [{ icon: 'bx-image-add', name: 'Open photos', key: 'Ctrl O', act: () => void openMore() }, { icon: 'bx-folder-open', name: 'Open folder', act: () => void openMore(true) }] : []), ...(host.cloud ? [{ icon: 'bx-cloud', name: 'Photos in Cloud', act: () => void flush(true).then(() => host.cloud!()) }] : []), ...(host.open ? ['-' as const] : []),
+            { icon: 'bx-export', name: 'Save as', key: 'Ctrl S', off: none, act: () => setDialog('save') }, ...(host.asViewer ? [{ icon: 'bx-images', name: 'Use as picture viewer', act: () => void viewer() }] : []), ...(host.settings ? ['-' as const, { icon: 'bx-cog', name: 'Settings', key: 'Ctrl ,', act: () => setDialog('settings') }] : []),
+            ...(host.close ? ['-' as const, { icon: 'bx-left-arrow-alt', name: 'Back to Cloud', act: () => void flush().then(() => host.close!()) }] : [])] },
+        { name: 'Edit', items: [{ icon: 'bx-undo', name: 'Undo', key: 'Ctrl Z', off: history.current.at === 0, act: () => step(-1) }, { icon: 'bx-redo', name: 'Redo', key: 'Ctrl Y', off: history.current.at >= history.current.list.length - 1, act: () => step(1) }, '-',
+            { icon: 'bx-copy', name: 'Copy edits', key: 'Ctrl C', off: none, act: () => setDialog('copy') }, { icon: 'bx-paste', name: 'Paste edits', key: 'Ctrl V', off: !hasClip, act: pasteNow }, { icon: 'bx-bookmark-plus', name: 'Save as preset', off: !isEdited(recipe), act: () => setDialog('preset') }, { icon: 'bx-reset', name: 'Reset edits', off: none, act: () => setDialog('reset') }, '-',
+            { icon: 'bx-select-multiple', name: 'Select all', key: 'Ctrl A', off: !photos.length, act: () => setSelected(new Set(photos.map((p) => p.id))) }] },
+        { name: 'Photo', items: [{ icon: 'bx-slider', name: 'Light and color', key: 'E', off: none, act: () => use('edit') }, { icon: 'bx-crop', name: 'Crop', key: 'R', off: none, act: () => use('crop') }, { icon: 'bx-band-aid', name: 'Healing', key: 'Q', off: none, act: () => use('heal') }, { icon: 'bx-shape-circle', name: 'Masking', key: 'W', off: none, act: () => use('mask') }, '-',
+            { icon: 'bx-rotate-left', name: 'Turn left', off: none, act: () => turn(-1) }, { icon: 'bx-rotate-right', name: 'Turn right', off: none, act: () => turn(1) }, '-', { icon: 'bx-chevron-left', name: 'Previous photo', off: index < 1, act: () => near(-1) }, { icon: 'bx-chevron-right', name: 'Next photo', off: index < 0 || index >= photos.length - 1, act: () => near(1) }] },
+        { name: 'View', items: [{ icon: 'bx-columns', name: 'Before and after', key: '\\', off: none, on: before, act: () => setBefore(!before) }, { icon: 'bx-search', name: 'Actual size', key: 'Z', off: none, on: zoom > 1, act: actual }, { icon: 'bx-image', name: 'Only the picture', key: 'V', off: none, on: only, act: () => (only ? use('edit') : lookOnly()) }, { icon: 'bx-fullscreen', name: 'Full screen', key: 'F', on: full, act: fullScreen }, '-',
+            ...(host.files ? [{ icon: 'bx-sidebar', name: 'File panel', on: !!folded, act: () => { if (folded) setSide(''); else showSide(host.online ? 'cloud' : 'local'); } }] : []), { icon: 'bx-dock-right', name: 'Edit panel', on: panel && !only, act: () => { if (only) use('edit'); else setPanel(!panel); } }, { icon: 'bx-dock-bottom', name: 'Filmstrip', on: filmstrip, act: () => setFilmstrip(!filmstrip) }] },
+        { name: 'Help', items: [{ icon: 'bx-command', name: 'Keyboard shortcuts', act: () => setDialog('keys') }] }];
+
+    return (
+        <div className={`pe${full && only ? ' pe--full' : ''}`} style={{ '--side': sideWidth + 'px', '--panel': panelWidth + 'px' } as never} onClick={() => setMenu(null)}>
+            <header className="pe-bar">
+                <Menubar menus={menus} home={host.close && (() => void flush().then(() => host.close!()))} />
+                <span className="pe-bar__name">{album && <span className="pe-bar__album">{album}</span>}<span>{photo?.name}</span>{raw && <b className="pe-raw">RAW</b>}</span>
+                {photo && <SyncState state={saved} online={!!host.online} reached={reached} at={savedAt} />}
+                {!only && photo && <><span className="pe-sep" />{T('bx-undo', 'Undo', () => step(-1), false, history.current.at === 0)}{T('bx-redo', 'Redo', () => step(1), false, history.current.at >= history.current.list.length - 1)}
+                    <span className="pe-wide"><span className="pe-sep" />{T('bx-copy', 'Copy edits', () => setDialog('copy'), false, !ready)}{T('bx-paste', 'Paste edits', pasteNow, false, !hasClip)}{T('bx-reset', 'Reset', () => setDialog('reset'), false, !isEdited(recipe))}<span className="pe-sep" /></span>{T('bx-columns', 'Before and after', () => setBefore(!before), before)}</>}
+                {photo && (only ? <button type="button" className="ps-btn ps-btn--primary ps-btn--sm" onClick={() => use('edit')}><i className="bx bx-pencil" /><span>{t('Edit')}</span></button> : <button type="button" className="ps-btn ps-btn--primary ps-btn--sm" disabled={!ready} onClick={() => setDialog('save')}><i className="bx bx-export" /><span>{t('Save as')}</span></button>)}
+            </header>
+            <div className="pe-body">
+                {host.files && !(only && full) && <><nav className="pe-rail pe-rail--left" aria-label={t('File panel')}>{T('bx-folder', 'Folders on this computer', () => showSide('local'), folded === 'local')}{T('bx-cloud', 'Folders in Cloud', () => showSide('cloud'), folded === 'cloud')}</nav>
+                    {folded && <><aside className="pe-files" aria-label={t('File panel')}><header><strong>{folded === 'local' ? t('This computer') : 'Cloud'}</strong>{folded === 'local' ? T('bx-folder-plus', 'Open folder', () => void openMore(true)) : host.cloud && T('bx-grid-alt', 'Photos in Cloud', () => void flush(true).then(() => host.cloud!()))}{T('bx-chevron-left', 'Hide', () => setSide(''))}</header><div className="pe-files__scroll"><FilePanel key={folded} files={host.files} place={folded} current={(folded === 'cloud') === !!host.online ? current : null} turn={ids} beside={photos.length > 0 && (folded === 'cloud') === !!host.online} onError={oops} /></div></aside><Grip side="left" width={sideWidth} usual={250} onWidth={setSideWidth} /></>}</>}
+                <main className="pe-stage" ref={stage} onPointerDownCapture={pinchDown} onPointerMoveCapture={pinchMove} onPointerUpCapture={pinchUp} onPointerCancelCapture={pinchUp} onWheel={(e) => { if (!ready) return; const next = Math.min(12, Math.max(1, zoom * Math.exp(-e.deltaY / 500))); setZoom(next); if (next === 1) setPan([0, 0]); }}>
+                    <div className={`pe-picture pe-picture--${placing || tool !== 'edit' ? tool : 'edit'}`} style={{ width: cw, height: ch, transform: `translate(${pan[0]}px, ${pan[1]}px)`, visibility: ready ? 'visible' : 'hidden' }} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onPointerLeave={() => setCursor(null)} onDoubleClick={() => { if (tool === 'edit') { setZoom(zoom === 1 ? Math.max(2, 1 / fit) : 1); setPan([0, 0]); } }}>
+                        <canvas ref={canvas} />
+                        {uncropped && <div className="pe-crop" style={{ left: `${crop[0] * 100}%`, top: `${crop[1] * 100}%`, width: `${crop[2] * 100}%`, height: `${crop[3] * 100}%` }}>{['move', 'nw', 'ne', 'sw', 'se', 'n', 's', 'w', 'e'].map((g) => <i key={g} className={`pe-crop__${g}`} onPointerDown={(e) => { e.stopPropagation(); e.currentTarget.parentElement!.parentElement!.setPointerCapture(e.pointerId); drag.current = { from: at(e), id: '', part: '', start: crop, grip: 'crop-' + g }; }} />)}</div>}
+                        {cursor && ready && ((tool === 'mask' && (placing?.kind === 'brush' || (!placing && active?.parts.at(-1)?.kind === 'brush'))) || tool === 'heal') && (() => { const d = (tool === 'heal' ? heal.r * 2 : brush.size) * size[1] * scale; return <span className="pe-brush" style={{ left: `${cursor[0] * 100}%`, top: `${cursor[1] * 100}%`, width: d, height: d }} />; })()}
+                    </div>
+                    {!ready && !error && photo && <div className="pe-loading"><span className="ps-loader" /><span>{raw ? t('Developing RAW') : t('Opening')}</span></div>}
+                    {!photo && !error && <div className="pe-start"><i className="bx bx-images" /><h1>{t('Open a photo')}</h1>{host.open ? <><p>{t('Choose a photo or a folder, or drop them here.')}</p><div className="pe-start__acts"><button type="button" className="ps-btn ps-btn--primary" onClick={() => void openMore()}><i className="bx bx-image-add" />{t('Open photos')}</button><button type="button" className="ps-btn" onClick={() => void openMore(true)}><i className="bx bx-folder-open" />{t('Open folder')}</button>{host.cloud && <button type="button" className="ps-btn" onClick={host.cloud}><i className="bx bx-cloud" />{t('Photos in Cloud')}</button>}</div>{host.asViewer && <button type="button" className="ps-btn ps-btn--ghost ps-btn--sm" onClick={() => void viewer()}>{t('Use as picture viewer')}</button>}</> : <p>{t('Open a photo to start.')}</p>}</div>}
+                    {only && photo && <div className="pe-look" onPointerDown={(e) => e.stopPropagation()}>{T('bx-chevron-left', 'Previous photo', () => near(-1), false, index < 1)}<span>{index + 1} / {photos.length}</span>{T('bx-chevron-right', 'Next photo', () => near(1), false, index >= photos.length - 1)}<span className="pe-sep" />{T('bx-zoom-out', 'Zoom out', () => { const n = Math.max(1, zoom / 1.4); setZoom(n); if (n === 1) setPan([0, 0]); }, false, zoom <= 1)}{T('bx-zoom-in', 'Zoom in', () => setZoom(Math.min(12, zoom * 1.4)))}<span className="pe-sep" />{T(full ? 'bx-exit-fullscreen' : 'bx-fullscreen', 'Full screen', fullScreen, full)}</div>}
+                    {error && <div className="pe-error" role="alert"><i className="bx bx-error-circle" /><span>{error}</span><button type="button" className="pe-tool" aria-label={t('Close')} onClick={() => setError('')}><i className="bx bx-x" /></button></div>}
+                    {placing && <div className="pe-hint">{t({ brush: 'Paint over the area.', linear: 'Drag across the photo.', radial: 'Drag out from the middle.', color: 'Click a color in the photo.', object: 'Click the object.' }[placing.kind as string] ?? '')}</div>}{before && <div className="pe-hint">{t('Before')}</div>}
+                </main>
+                {!only && panel && photo && <><Grip side="right" width={panelWidth} usual={300} onWidth={setPanelWidth} /><aside className="pe-panel" aria-label={t('Edits')}>
+                    <Histogram data={histogram} />
+                    <p className="pe-meta">{info ? [info.camera, info.focal ? `${Math.round(info.focal)} mm` : '', info.aperture ? `f/${info.aperture.toFixed(1)}` : '', info.shutter ? (info.shutter < 1 ? `1/${Math.round(1 / info.shutter)}` : info.shutter) + ' s' : '', info.iso ? `ISO ${info.iso}` : ''].filter(Boolean).join(', ') : ready ? `${size[0]} x ${size[1]}` : ' '}</p>
+                    <div className="pe-panel__scroll" inert={!ready}>
+                        {tool === 'edit' && <>
+                            <Section title={t('Presets')}><div className="pe-presets" onPointerLeave={() => setPeek(null)}>
+                                {[...own, ...LOOKS].map((p) => <div key={p.id}><button type="button" onPointerEnter={(e) => { if (e.pointerType === 'mouse') setPeek(p.clip); }} onClick={() => usePreset(p)}>{own.includes(p) ? p.name : t(p.name)}</button>{own.includes(p) && T('bx-trash', 'Delete preset', () => void keepPresets((all) => all.filter((x) => x.id !== p.id)))}</div>)}</div>
+                                <button type="button" className="ps-btn ps-btn--ghost ps-btn--sm" disabled={!isEdited(recipe)} onClick={() => setDialog('preset')}><i className="bx bx-plus" />{t('Save as preset')}</button></Section>
+                            {sections(whole)}
+                            <Section title={t('Lens')} edited={touched('lens.')} onReset={reset('lens.')}>{S('lens.distortion', 'Distortion')}{S('lens.vignette', 'Vignetting')}{S('lens.defringe', 'Defringe', { min: 0 })}</Section>
+                            <Section title={t('Effects')} edited={touched('effects.')} onReset={reset('effects.')}>{S('effects.vignette', 'Vignette')}{S('effects.midpoint', 'Midpoint', { min: 0 })}{S('effects.feather', 'Feather', { min: 0 })}{S('effects.grain', 'Grain', { min: 0 })}{S('effects.grainSize', 'Grain size', { min: 0 })}</Section>
+                        </>}
+                        {tool === 'crop' && <Section title={t('Crop and geometry')} open edited={touched('geometry.')} onReset={reset('geometry.')}>
+                            <div className="pe-tabs pe-tabs--wrap">{RATIOS.map(([name, r]) => <button type="button" key={name} aria-pressed={ratio === r} onClick={() => setRatioNow(r)}>{t(name)}</button>)}</div>
+                            <div className="pe-row">{T('bx-rotate-left', 'Turn left', () => turn(-1))}{T('bx-rotate-right', 'Turn right', () => turn(1))}{T('bx-reflect-vertical', 'Flip horizontally', () => put({ 'geometry.flipX': !get(recipe, 'geometry.flipX') }))}{T('bx-reflect-horizontal', 'Flip vertically', () => put({ 'geometry.flipY': !get(recipe, 'geometry.flipY') }))}</div>
+                            {S('geometry.angle', 'Straighten', { min: -45, max: 45, step: .1 })}{S('geometry.vertical', 'Vertical')}{S('geometry.horizontal', 'Horizontal')}</Section>}
+                        {tool === 'heal' && <Section title={t('Healing')} open edited={touched('heal.')} onReset={reset('heal.')}><p className="pe-help">{t('Click a spot to cover it with a nearby part of the photo.')}</p><div className="pe-tabs">{[false, true].map((c) => <button type="button" key={String(c)} aria-pressed={heal.clone === c} onClick={() => setHeal({ ...heal, clone: c })}>{c ? t('Clone') : t('Heal')}</button>)}</div><Slider label={t('Size')} min={.5} max={20} step={.5} base={3} value={heal.r * 100} onChange={(v) => setHeal({ ...heal, r: v / 100 })} />{spots.length > 0 && <button type="button" className="ps-btn ps-btn--ghost ps-btn--sm" onClick={() => put({ 'heal.spots': spots.slice(0, -1) as unknown as Json })}>{t('Remove last spot')}</button>}</Section>}
+                        {tool === 'mask' && <>
+                            <Section title={t('New mask')} open><div className="pe-kinds">{MASKS.filter((m) => host.segment || !isAi(m.kind)).map((m) => <button type="button" key={m.kind} aria-pressed={placing?.kind === m.kind && !placing.mask} onClick={() => begin(m.kind)}><i className={`bx ${m.icon}`} />{t(m.name)}</button>)}</div>{waiting > 0 && <p className="pe-help">{t('This photo has AI masks. Open it in PlainShow Photo on a computer to find them.')}</p>}</Section>
+                            {list.length > 0 && <Section title={t('Masks')} open><ul className="pe-masks">{list.map((m) => <li key={m.id} className={m.id === mask ? 'is-active' : ''}>{naming === m.id ? <input className="ps-input" autoFocus maxLength={60} defaultValue={m.name} aria-label={t('Name')} onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') e.currentTarget.blur(); }} onBlur={(e) => { const name = e.target.value.trim(); setNaming(null); if (name && name !== m.name) putMask({ ...live.current.masks[m.id], name }); }} /> : <button type="button" title={t('Double-click to rename')} onClick={() => setMask(m.id === mask ? null : m.id)} onDoubleClick={() => { setMask(m.id); setNaming(m.id); }}><i className={`bx ${kindOf(m.parts[0]?.kind)?.icon ?? 'bx-shape-circle'}`} />{m.name}{Object.keys(m.settings).length > 0 && <span className="pe-dot" />}{m.parts.some((p) => jobs.some((j) => j.id === p.id)) && <span className="ps-loader pe-spin" />}</button>}{T(m.visible ? 'bx-show' : 'bx-hide', 'Show mask', () => putMask({ ...m, visible: !m.visible }))}{T('bx-trash', 'Delete mask', () => dropMask(m.id))}</li>)}</ul></Section>}
+                            {active && <>
+                                <Section key={active.id} title={active.name} open>
+                                    <div className="pe-row">{T('bx-show-alt', 'Show overlay', () => setOverlay(!overlay), overlay)}{T('bx-duplicate', 'Duplicate mask', () => copyMask(active, false))}{T('bx-adjust', 'Duplicate and invert', () => copyMask(active, true))}{T('bx-reset', 'Reset', () => putMask({ ...active, settings: {} }), false, !Object.keys(active.settings).length)}{active.parts.at(-1)?.kind === 'brush' && T('bx-eraser', 'Erase', () => setBrush({ ...brush, erase: !brush.erase }), brush.erase)}</div>
+                                    <Slider label={t('Amount')} min={0} max={100} base={100} value={active.amount} onChange={(v, done) => putMask({ ...active, amount: v }, done)} />
+                                </Section>
+                                <Section title={t('Area')} open>
+                                    <ul className="pe-parts">{active.parts.map((p, i) => { const edit = (next: Partial<MaskPart>) => putMask({ ...active, parts: active.parts.map((q) => (q.id === p.id ? { ...q, ...next } : q)) }); return <li key={p.id}><i className={`bx ${kindOf(p.kind)?.icon}`} /><span>{t(kindOf(p.kind)?.name ?? '')}</span>{i > 0 && <select value={p.mode} aria-label={t('How it joins')} onChange={(e) => edit({ mode: e.target.value as MaskPart['mode'] })}><option value="add">{t('Add')}</option><option value="subtract">{t('Subtract')}</option><option value="intersect">{t('Intersect')}</option></select>}{T('bx-adjust', 'Invert', () => edit({ invert: !p.invert }), !!p.invert)}{active.parts.length > 1 && i > 0 && T('bx-x', 'Remove', () => putMask({ ...active, parts: active.parts.filter((q) => q.id !== p.id) }))}</li>; })}</ul>
+                                    <div className="pe-row">{(['add', 'subtract', 'intersect'] as const).map((mode) => <select key={mode} value="" aria-label={t({ add: 'Add', subtract: 'Subtract', intersect: 'Intersect' }[mode])} onChange={(e) => begin(e.target.value as MaskKind, mode, active.id)}><option value="">{t({ add: 'Add', subtract: 'Subtract', intersect: 'Intersect' }[mode])}</option>{MASKS.filter((m) => host.segment || !isAi(m.kind)).map((m) => <option key={m.kind} value={m.kind}>{t(m.name)}</option>)}</select>)}</div>
+                                    {active.parts.at(-1)?.kind === 'brush' && <><Slider label={t('Brush size')} min={1} max={60} base={12} value={Math.round(brush.size * 100)} onChange={(v) => setBrush({ ...brush, size: v / 100 })} /><Slider label={t('Softness')} min={0} max={100} base={60} value={Math.round(brush.soft * 100)} onChange={(v) => setBrush({ ...brush, soft: v / 100 })} /></>}
+                                    {active.parts.map((p) => ({ radial: [['feather', 'Feather']], color: [['range', 'Range']], luminance: [['min', 'From'], ['max', 'To'], ['soft', 'Softness']] }[p.kind as string] ?? []).map(([k, name]) => <Slider key={p.id + k} label={t(name)} min={0} max={100} base={50} value={Math.round((p.shape[k] as number) * 100)} onChange={(v, done) => setShape({ id: active.id, part: p.id }, { ...p.shape, [k]: v / 100 }, done)} />))}
+                                    {active.parts.filter((p) => p.kind === 'radial').map((p) => <Slider key={p.id + 'angle'} label={t('Angle')} min={-90} max={90} value={Math.round(((p.shape.angle as number) ?? 0) * 180 / Math.PI)} onChange={(v, done) => setShape({ id: active.id, part: p.id }, { ...p.shape, angle: v * Math.PI / 180 }, done)} />)}
+                                </Section>
+                                {sections(inMask(active))}
+                            </>}
+                        </>}
+                    </div>
+                </aside></>}
+                {!only && photo && <nav className="pe-rail" aria-label={t('Tools')}>{T('bx-slider', 'Edit (E)', () => use('edit'), tool === 'edit')}{T('bx-crop', 'Crop (R)', () => use('crop'), tool === 'crop')}{T('bx-band-aid', 'Healing (Q)', () => use('heal'), tool === 'heal')}{T('bx-shape-circle', 'Masking (W)', () => use('mask'), tool === 'mask')}</nav>}
+            </div>
+            {photos.length > (only ? 1 : 0) && filmstrip && !(only && full) && <div className="pe-strip" role="listbox" aria-multiselectable aria-label={t('Photos')}>{photos.map((p) => <button type="button" role="option" key={p.id} aria-selected={selected.has(p.id)} className={`pe-thumb${p.id === current ? ' is-current' : ''}`} title={p.name} onClick={(e) => pick(e, p)} onContextMenu={(e) => { e.preventDefault(); if (!selected.has(p.id)) setSelected(new Set([p.id])); setMenu({ x: Math.min(e.clientX, innerWidth - 220), y: Math.max(8, e.clientY - 210) }); }}>{thumbs[p.id] ? <img src={thumbs[p.id]} alt={p.name} draggable={false} /> : <i className="bx bx-image" />}{isRaw(p.name, p.mime) && <b className="pe-raw">RAW</b>}{edited.has(p.id) && <i className="bx bx-slider pe-thumb__edited" title={t('Edited')} />}</button>)}</div>}
+            <footer className="pe-status">
+                {jobs.map((j) => <span key={j.id} className="pe-job"><span>{j.text}</span><progress value={j.part} max={1} /><b>{Math.round(j.part * 100)}%</b><button type="button" aria-label={t('Stop')} onClick={j.stop}><i className="bx bx-x" /></button></span>)}{note && <span>{note}</span>}
+                <span className="pe-status__right">{selected.size > 1 ? t('{n} of {all} selected', { n: selected.size, all: photos.length }) : t('{n} photos', { n: photos.length })}</span>{ready && <span>{Math.round(scale * 100)}%</span>}</footer>
+            {menu && <div className="pe-menu" role="menu" style={{ left: menu.x, top: menu.y }}>{([['bx-pencil', 'Edit', () => { const first = targets[0]; if (first) void choose(first.id); setTool('edit'); }], ['bx-copy', 'Copy edits', () => { const first = targets[0]; if (first) void choose(first.id).then(() => setDialog('copy')); }], ['bx-paste', 'Paste edits', pasteNow], ['bx-select-multiple', 'Select all', () => setSelected(new Set(photos.map((p) => p.id)))], ['bx-reset', 'Reset', () => setDialog('reset')], ...(host.asViewer ? [['bx-images', 'Use as picture viewer', () => void viewer()] as const] : [])] as const).map(([icon, name, act]) => <button type="button" role="menuitem" key={name} onClick={act}><i className={`bx ${icon}`} />{t(name)}</button>)}</div>}
+            {dialog === 'copy' && <CopyDialog recipe={recipe} onClose={() => setDialog(null)} onCopy={(groups) => { setClip(copy(live.current, groups)); copied.current = photo?.id ?? null; setHasClip(true); setDialog(null); say(t('Edits copied.')); }} />}
+            {dialog === 'keys' && <Shortcuts onClose={() => setDialog(null)} />}
+            {dialog === 'settings' && <SettingsDialog host={host} looking={looking} setLooking={setLooking} onViewer={host.asViewer && (() => { setDialog(null); void viewer(); })} onClose={() => setDialog(null)} onError={oops} />}
+            {dialog === 'preset' && <CopyDialog named recipe={recipe} onClose={() => setDialog(null)} onCopy={(groups, name) => { const clip = copy(live.current, groups); setDialog(null); void keepPresets((all) => [...all, { id: uid(), name, clip }]); }} />}
+            {dialog === 'save' && photo && <SaveDialog photo={photo} places={host.places} online={host.online} onClose={() => setDialog(null)} onSave={save} />}
+            {dialog === 'reset' && <Dialog title={t('Reset edits')} onClose={() => setDialog(null)} footer={<><button type="button" className="ps-btn ps-btn--ghost" onClick={() => setDialog(null)}>{t('Cancel')}</button><button type="button" className="ps-btn ps-btn--danger" onClick={() => { setDialog(null); void apply(() => empty(), 'Edits removed from {n} photos.'); }}>{t('Reset')}</button></>}><p>{t('Remove every edit from {n} photos? The originals are not touched.', { n: Math.max(1, targets.length) })}</p></Dialog>}
+        </div>
+    );
+}
+
+/** What to take along: for copying, and with `named` for a new preset. */
+function CopyDialog({ recipe, named, onClose, onCopy }: { recipe: Recipe; named?: boolean; onClose: () => void; onCopy: (groups: GroupId[], name: string) => void }) {
+    const used = GROUPS.filter((g) => { const c = copy(recipe, [g.id]); return Object.keys(c.settings).length || c.masks.length; }).map((g) => g.id);
+    const [on, setOn] = useState<GroupId[]>(GROUPS.filter((g) => g.on && (!named || used.includes(g.id))).map((g) => g.id)), [name, setName] = useState('');
+    return <Dialog title={named ? t('Save as preset') : t('Copy edits')} onClose={onClose} footer={<><button type="button" className="ps-btn ps-btn--ghost" onClick={onClose}>{t('Cancel')}</button><button type="button" className="ps-btn ps-btn--primary" disabled={!on.length || (named && !name.trim())} onClick={() => onCopy(on, name.trim())}>{named ? t('Save') : t('Copy')}</button></>}>
+        {named && <label className="pe-field"><span>{t('Name')}</span><input className="ps-input" autoFocus maxLength={60} value={name} onChange={(e) => setName(e.target.value)} /></label>}
+        <div className="pe-tabs"><button type="button" onClick={() => setOn(GROUPS.map((g) => g.id))}>{t('All')}</button><button type="button" onClick={() => setOn(used)}>{t('Changed')}</button><button type="button" onClick={() => setOn([])}>{t('None')}</button></div>
+        <div className="pe-checks">{GROUPS.map((g) => <label key={g.id}><input type="checkbox" checked={on.includes(g.id)} onChange={(e) => setOn(e.target.checked ? [...on, g.id] : on.filter((x) => x !== g.id))} /><span>{t(GROUP_NAMES[g.id])}</span>{used.includes(g.id) && <span className="pe-dot" title={t('Edited')} />}</label>)}</div></Dialog>;
+}
+
+function SaveDialog({ photo, places, online, onClose, onSave }: { photo: Photo; places: SaveAs['where'][]; online?: boolean; onClose: () => void; onSave: (as: SaveAs, quality: number, longest: number) => void }) {
+    const raw = isRaw(photo.name, photo.mime), stem = photo.name.replace(/\.[^.]+$/, ''), can = places.filter((p) => p !== 'replace' || (!raw && /^image\/(jpeg|png|webp)$/.test(photo.mime)));
+    const [where, setWhere] = useState(can[0]), [type, setType] = useState<SaveAs['type']>('image/jpeg'), [quality, setQuality] = useState(92), [size, setSize] = useState(0), [name, setName] = useState(stem + '-edited');
+    const kind = where === 'replace' ? photo.mime as SaveAs['type'] : type, ending = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' }[kind];
+    return <Dialog title={t('Save as')} onClose={onClose} footer={<><button type="button" className="ps-btn ps-btn--ghost" onClick={onClose}>{t('Cancel')}</button><button type="button" className={`ps-btn ${where === 'replace' ? 'ps-btn--danger' : 'ps-btn--primary'}`} disabled={!name.trim()} onClick={() => onSave({ where, type: kind, name: where === 'replace' ? photo.name : name.trim() + ending }, quality / 100, where === 'replace' ? 0 : size)}>{where === 'replace' ? t('Replace original') : t('Save')}</button></>}>
+        <div className="pe-tabs">{can.map((p) => <button type="button" key={p} aria-pressed={where === p} onClick={() => setWhere(p)}>{t({ copy: 'On this computer', cloud: 'In Cloud', replace: 'Replace original' }[p])}</button>)}</div>
+        {where === 'replace' ? <p>{t(online ? 'The edits become part of {name} and cannot be changed afterwards. Cloud keeps the original under Versions.' : 'The edits become part of {name} and cannot be changed afterwards. The original goes to the trash.', { name: photo.name })}</p> : <><label className="pe-field"><span>{t('Name')}</span><input className="ps-input" value={name} onChange={(e) => setName(e.target.value)} /></label>
+            <label className="pe-field"><span>{t('Format')}</span><select className="ps-select" value={type} onChange={(e) => setType(e.target.value as SaveAs['type'])}><option value="image/jpeg">JPEG</option><option value="image/png">PNG</option><option value="image/webp">WebP</option></select></label>
+            <label className="pe-field"><span>{t('Longest side')}</span><select className="ps-select" value={size} onChange={(e) => setSize(Number(e.target.value))}><option value={0}>{t('Full size')}</option>{[4096, 2560, 1920, 1080].map((n) => <option key={n} value={n}>{n} px</option>)}</select></label></>}
+        {kind !== 'image/png' && <Slider label={t('Quality')} min={40} max={100} base={92} value={quality} onChange={setQuality} />}</Dialog>;
+}

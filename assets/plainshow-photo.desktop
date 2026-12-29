@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PlainShow Photo
+Comment=View and edit photos, RAW included
+Exec=plainshow-photo %U
+Icon=plainshow-photo
+Categories=Graphics;Photography;Viewer;
+MimeType=x-scheme-handler/plainshow-photo;image/jpeg;image/png;image/webp;image/avif;image/gif;image/bmp;image/x-dcraw;image/x-adobe-dng;image/x-canon-cr2;image/x-canon-cr3;image/x-canon-crw;image/x-fuji-raf;image/x-nikon-nef;image/x-nikon-nrw;image/x-olympus-orf;image/x-panasonic-rw2;image/x-pentax-pef;image/x-sony-arw;image/x-sony-sr2;image/x-sony-srf;
+StartupWMClass=plainshow-photo
