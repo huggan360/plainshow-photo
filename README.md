@@ -10,27 +10,28 @@ Originals are never touched. An edit is a small recipe kept beside the photo, un
 ## What it does
 
 - Light, color, presence, tone curve, color mixer, color grading, detail, lens, effects, crop, straighten, perspective, healing and cloning
-- Effects: one-click looks fitted to the photo, a light source with rays, bloom, stars, dream glow, light leaks, and (made in the program) mist, depth blur and light that follow how far away things are
-- Automatic light, for one photo or many
-- Masks: subject, sky, background and object (AI, in the program), brush, linear and radial gradients, color and luminance ranges, which can be added, subtracted and intersected
+- Effects: up to six light sources in any color with glow and rays, bloom, stars, dream glow, light leaks, and (made in the program) mist, depth blur and light that follow how far away things are
+- Automatic light, for one photo or many: the program recognises what the photo is of (a portrait, a night street, snow, fog and so on) and sets light and color the way that scene asks for. In the browser it goes by the photo's light and colors
+- Masks: subject, sky, background and object (AI, in the program), brush, linear and radial gradients, color and luminance ranges, which can be added, subtracted and intersected. Settings come before the mask is made, and gradients and healing spots can be moved and reshaped afterwards
 - RAW files, developed from the sensor's data, with a RAW mark on them
 - Masks have the same settings as the whole photo, with their own tone curve, color mixer and color grading
 - A file panel with the folders on the computer and in Cloud (in the program)
 - A view with only the picture, used when a photo is opened from the computer's file manager
 - Copy edits and choose what goes along, paste to many photos at once. AI masks are found again in each photo
-- Presets, with a preview while the pointer is over them
+- 63 presets in nine categories with previews, and your own presets and categories. Icons show which use AI masks, depth, automatic light or effects
 - Every change is saved by itself. Edits to Cloud photos show up on other devices within seconds, and wait on the device while there is no connection
 - Save as JPEG, PNG or WebP on the computer or in Cloud
 
 | Key | Action |
 | --- | --- |
-| E, G, R, Q, W | Edit, effects, crop, healing, masking |
+| E, P, G, R, Q, W | Edit, presets, effects, crop, healing, masking |
 | Left, Right | Previous and next photo |
 | Ctrl+C, Ctrl+V | Copy and paste edits |
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
 | Ctrl+A, Ctrl+click, Shift+click | Select photos |
 | Ctrl+S | Save as |
-| `\` | Before and after |
+| Right mouse button, `\` | Before and after |
+| Mouse wheel | Zoom where the pointer is |
 | O | Show the mask |
 | [ and ] | Brush size |
 | Z | Zoom to full size |
@@ -45,7 +46,7 @@ Download the archive for your system from [Releases](https://github.com/huggan36
 - **Arch and CachyOS:** install `qt6-webengine` and `qtkeychain-qt6`, extract the archive and run `sh ops/install-linux.sh` in it.
 - **Other Linux distributions:** build from source.
 
-AI masks and depth effects download their model the first time (15 to 180 MB each) and check it. The photos stay on the computer. The exact subject model needs about 7 GB of memory while it works; with less than 9 GB free, a lighter and less exact one is used.
+AI masks, depth effects and scene recognition download their model the first time (15 to 180 MB each) and check it. The photos stay on the computer. The exact subject model needs about 7 GB of memory while it works; with less than 9 GB free, a lighter and less exact one is used.
 
 ### Build
 

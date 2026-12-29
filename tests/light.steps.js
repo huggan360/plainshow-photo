@@ -4,13 +4,13 @@ window.section = async (name) => { const s = await until(name, () => qa('.pe-sec
 window.slide = async (name, label, v) => { const s = await section(name), i = [...s.querySelectorAll('input[type=range]')].find((e) => e.getAttribute('aria-label') === label); if (!i) throw Error('no ' + label); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, v); i.dispatchEvent(new Event('input', { bubbles: true })); i.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })); await wait(60); };
 window.values = () => Object.fromEntries(qa('.pe-section input[type=range]').map((e) => [e.getAttribute('aria-label'), e.value]).slice(0, 6));
 window.pick = async (name, label) => { [...(await section(name)).querySelectorAll('.pe-tabs button')].find((b) => b.textContent === label).click(); await wait(350); };
-await go('p122'); await until('auto', () => q('[aria-label="Automatic light"]')).then((b) => b.click()); await wait(400); return JSON.stringify(values());
+await go('p122'); await until('auto', () => q('[aria-label="Automatic light"]')).then((b) => b.click()); await until('light', () => values().Exposure !== '0' || values().Whites !== '0'); return JSON.stringify(values());
 ----
-await go('p10'); q('[aria-label="Automatic light"]').click(); await wait(400); return JSON.stringify(values());
+await go('p10'); q('[aria-label="Automatic light"]').click(); await until('light', () => values().Exposure !== '0' || values().Whites !== '0'); return JSON.stringify(values());
 ----
-await go('p984'); q('[aria-label="Automatic light"]').click(); await wait(400); return JSON.stringify(values());
+await go('p984'); q('[aria-label="Automatic light"]').click(); await until('light', () => values().Exposure !== '0' || values().Whites !== '0'); return JSON.stringify(values());
 ----
-await go('p1027'); q('[aria-label="Automatic light"]').click(); await wait(400); return JSON.stringify(values());
+await go('p1027'); q('[aria-label="Automatic light"]').click(); await until('light', () => values().Exposure !== '0' || values().Whites !== '0'); return JSON.stringify(values());
 ----
 await go('p1011'); await slide('Vignette', 'Strength', -85); await slide('Vignette', 'Shape', -100); await slide('Vignette', 'Feather', 25); await slide('Vignette', 'Midpoint', 75); await wait(300); return 'square';
 ----

@@ -1,4 +1,7 @@
-import type { Settings } from './recipe.ts';
+import { finer, withLamps } from './recipe.ts';
+import type { Lamp, Settings } from './recipe.ts';
+import { guess, isSkin, taste } from './scene.ts';
+import type { Kinds } from './scene.ts';
 
 type Picture = { data: Uint8ClampedArray | Uint8Array; width: number; height: number };
 const linear = (v: number) => (v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4), clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v)), whole = (v: number) => Math.round(v);
@@ -10,46 +13,59 @@ export function levels(image: Picture) {
     return (part: number) => { let sum = 0; for (let i = 0; i < 256; i++) { sum += bins[i]; if (sum >= part * n && sum > 0) return i / 255; } return 1; };
 }
 
-/** As `levels`, but what matters counts: the middle more than the edges, and a blown-out sky hardly at all. */
-function subject(image: Picture) {
+/** As `levels`, but what matters counts: the middle more than the edges, a blown-out sky hardly at all, and in portraits above all the skin. */
+function subject(image: Picture, skin = 0) {
     const bins = new Float32Array(256), { data, width: w, height: h } = image; let n = 0;
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
         const i = (y * w + x) * 4; if (!data[i + 3]) continue; const v = (data[i] * .2126 + data[i + 1] * .7152 + data[i + 2] * .0722) / 255, dx = x / w - .5, dy = y / h - .54;
-        const weight = (.25 + Math.exp(-(dx * dx + dy * dy) * 7)) * (1 - .9 * clamp((v - .8) / .14, 0, 1)); bins[Math.round(v * 255)] += weight; n += weight;
+        const weight = (.25 + Math.exp(-(dx * dx + dy * dy) * 7)) * (1 - .9 * clamp((v - .8) / .14, 0, 1)) * (skin && isSkin(data[i], data[i + 1], data[i + 2]) ? 1 + 5 * skin : 1); bins[Math.round(v * 255)] += weight; n += weight;
     }
     return (part: number) => { let sum = 0; for (let i = 0; i < 256; i++) { sum += bins[i]; if (sum >= part * n && sum > 0) return i / 255; } return 1; };
 }
 
+const burnt = (i: Picture) => { let n = 0; for (let k = 0; k < i.data.length; k += 4) if (Math.min(i.data[k], i.data[k + 1], i.data[k + 2]) > 249) n++; return n / (i.width * i.height); };
+
+/** Slider values that take a color cast away, read from what is nearly grey. */
+function cast({ data }: Picture): [number, number] {
+    const sum = [0, 0, 0]; let n = 0;
+    for (let i = 0; i < data.length; i += 4) { const [r, g, b] = [data[i], data[i + 1], data[i + 2]], top = Math.max(r, g, b); if (top < 50 || top > 245 || top - Math.min(r, g, b) > top * .28) continue; sum[0] += linear(r / 255); sum[1] += linear(g / 255); sum[2] += linear(b / 255); n++; }
+    // Too little grey to trust.
+    if (n < data.length / 4 * .06) return [0, 0]; const [r, g, b] = sum; return [clamp(-Math.log2(r / b) / 1.2 * 100, -28, 28), clamp(Math.log2(g / Math.sqrt(r * b)) / .6 * 100, -22, 22)];
+}
+
 /**
- * Light settings that suit this photo. `look` develops it with the settings so far. Each slider is
- * found by trying: it moves until the picture itself measures right, so RAW files, flat scans and
- * photos with a strong sky all end up where they should, whatever the slider does to them.
+ * Light that suits this photo, as somebody who knows the craft would set it. First what the photo is
+ * of (`kinds`, from the model; told from its colors without one) decides what is wanted: see scene.ts.
+ * Then each slider is found by trying: `look` develops the photo, and the slider moves until the
+ * picture itself measures right. Color and presence settings the person has made are left to them (`taken`).
  */
-export function autoLight(look: (settings: Settings) => Picture): Settings {
-    const out: Settings = { 'light.exposure': 0, 'light.contrast': 0, 'light.highlights': 0, 'light.shadows': 0, 'light.whites': 0, 'light.blacks': 0, 'presence.vibrance': 0 };
+export function autoLight(look: (settings: Settings) => Picture, kinds?: Kinds | null, taken: (key: string) => boolean = () => false): Settings {
+    const out: Settings = { 'light.exposure': 0, 'light.contrast': 0, 'light.highlights': 0, 'light.shadows': 0, 'light.whites': 0, 'light.blacks': 0 }, first = look(out), want = taste(kinds ?? guess(first)), empty = clamp((.05 - levels(first)(.35)) / .04, 0, 1), v = (key: string) => out[key] as number;
     /** Moves a slider until `measure`, which rises with it, reaches the goal. */
     const solve = (key: string, low: number, high: number, goal: number, measure: (image: Picture) => number, round = 1) => {
         for (let i = 0; i < 6; i++) { const mid = (low + high) / 2; if (measure(look({ ...out, [key]: mid })) < goal) low = mid; else high = mid; }
         out[key] = Number((Math.round((low + high) / 2 / round) * round).toFixed(2)) + 0;
     };
-    const first = look(out), middle = subject(first)(.5), all = levels(first), night = clamp((.4 - middle) / .22, 0, 1) * clamp((.55 - all(.75)) / .25, 0, 1);
-    // Night stays night: it is lifted a little. Everything else moves most of the way to a good middle.
-    const goal = middle < .46 ? middle + (.46 - middle) * (.78 - .48 * night) : middle > .54 ? middle - (middle - .54) * .4 : middle;
-    solve('light.exposure', -1, 2.2 - .9 * night, goal, (i) => subject(i)(.5), .05);
-    if (Math.abs(out['light.exposure'] as number) < .1) out['light.exposure'] = 0;
+    // Color and depth first, for they change how bright everything is.
+    const own = (key: string, value: number) => { if (!taken(key) && Math.round(value)) out[key] = whole(value); }, [temp, tint] = cast(first);
+    own('wb.temp', want.temp + temp * want.balance); own('wb.tint', tint * want.balance); own('presence.clarity', want.clarity); own('presence.texture', want.texture); own('presence.dehaze', want.dehaze); own('detail.colorNoise', want.noise); own('detail.noise', want.noise * .4);
+    const heart = (i: Picture) => subject(i, want.skin)(.5), middle = heart(look(out)), goal = middle + (want.middle - middle) * (middle < want.middle ? want.up : want.down);
+    // Where a third of the photo is pure black there is nothing to lift but noise.
+    const most = want.reach * (1 - .4 * empty * clamp((.4 - want.middle) / -.1 + .5, 0, 1)), open = want.open * (1 - .7 * empty);
+    solve('light.exposure', -.8, most, goal, heart, .05); if (Math.abs(v('light.exposure')) < .1) out['light.exposure'] = 0;
     // Bright parts get their drawing back, dark parts open up; neither may turn grey.
-    if (levels(look(out))(.94) > .88) solve('light.highlights', -75, 0, .88, (i) => levels(i)(.94));
-    const dark = .115 - .06 * night; if (subject(look(out))(.12) < dark) solve('light.shadows', 0, 55 - 25 * night, dark, (i) => subject(i)(.12));
-    solve('light.whites', -10, 40, .965, (i) => levels(i)(.99)); solve('light.blacks', -20, 8, .025, (i) => levels(i)(.01));
-    const now = levels(look(out)), spread = now(.9) - now(.1); out['light.contrast'] = whole(clamp((.68 - spread) * 45, 0, 18) * (1 - .6 * night));
-    solve('light.exposure', (out['light.exposure'] as number) - .4, (out['light.exposure'] as number) + .4, goal, (i) => subject(i)(.5), .05); // the others moved the middle
+    // What is burnt out holds nothing to bring back: pulling it down only paints it grey.
+    const lost = burnt(first); if (levels(look(out))(.94) > want.bright) solve('light.highlights', -80 + 65 * clamp((lost - .02) / .08, 0, 1), 0, want.bright, (i) => levels(i)(.94));
+    if (open > 0 && subject(look(out))(.12) < want.floor) solve('light.shadows', 0, open, want.floor, (i) => subject(i)(.12));
+    solve('light.whites', -12, 28, want.white, (i) => levels(i)(.99)); solve('light.blacks', -15, 14, want.black, (i) => levels(i)(.01));
+    // A flat photo takes more contrast than one that has it already.
+    const now = levels(look(out)), spread = now(.9) - now(.1); out['light.contrast'] = whole(want.contrast + clamp((.62 - spread) * 25, -6, 8) * clamp(want.contrast / 5, 0, 1));
+    solve('light.exposure', Math.max(-.8, v('light.exposure') - .4), Math.min(most, v('light.exposure') + .4), goal, heart, .05); // the others moved the middle
     // Brightening never burns out what still had drawing.
-    const burnt = (i: Picture) => { let n = 0; for (let k = 0; k < i.data.length; k += 4) if (Math.min(i.data[k], i.data[k + 1], i.data[k + 2]) > 249) n++; return n / (i.width * i.height); }, before = burnt(first);
-    for (let i = 0; i < 6 && burnt(look(out)) > before + .012; i++) { if ((out['light.whites'] as number) > 0) out['light.whites'] = Math.max(0, (out['light.whites'] as number) - 12); else out['light.exposure'] = Number(((out['light.exposure'] as number) - .1).toFixed(2)); }
+    for (let i = 0; i < 6 && burnt(look(out)) > lost + .012; i++) { if (v('light.whites') > 0) out['light.whites'] = Math.max(0, v('light.whites') - 12); else out['light.exposure'] = Number((v('light.exposure') - .1).toFixed(2)); }
     // A dull photo gets some color, a colorful one is left alone.
     const image = look(out); let color = 0, n = 0; for (let i = 0; i < image.data.length; i += 16) { const [r, g, b] = [image.data[i], image.data[i + 1], image.data[i + 2]]; color += Math.max(r, g, b) - Math.min(r, g, b); n++; }
-    out['presence.vibrance'] = whole(clamp(24 - color / Math.max(1, n) * .22, 0, 18));
-    return out;
+    own('presence.vibrance', want.vibrance * clamp(1.7 - color / Math.max(1, n) / 60, 0, 1.4)); return out;
 }
 
 /** The brightest place, preferring large bright areas in the upper part, where a sun or a lamp would be. */
@@ -76,13 +92,13 @@ export const DEEP: ReadonlySet<Mood> = new Set(['mist', 'depth']);
 export function mood(kind: Mood, image: Picture, deep: boolean): Settings {
     const at = levels(image), sun = brightest(image), from = whole(clamp(at(.94) * 100 - 6, 35, 94)), dark = at(.5) < .3;
     // A photo that is bright already needs less light added.
-    const k = clamp(1.25 - at(.75) * .75, .5, 1.1) * clamp(1.75 - at(.5) * 1.5, .3, 1), n = (v: number) => whole(v * k), relight = (v: number): Settings => (deep ? { 'fx.relight': v } : {});
+    const k = clamp(1.25 - at(.75) * .75, .5, 1.1) * clamp(1.75 - at(.5) * 1.5, .3, 1), n = (v: number) => whole(v * k), up = (v: number) => finer(n(v) / 100), lamp = (more: Partial<Lamp>): Settings => withLamps([{ x: sun[0], y: sun[1], glow: 0, size: 60, hue: 33, sat: 40, rays: 0, length: 70, scene: 0, ...more }]);
     switch (kind) {
-        case 'golden': return { 'fx.sunPoint': sun, 'fx.sun': n(42), 'fx.sunSize': 55, 'fx.sunWarm': 70, 'fx.rays': n(45), 'fx.raysLength': 70, 'fx.bloom': n(30), 'fx.bloomFrom': from, 'fx.bloomSize': 65, 'fx.bloomWarm': 50, ...relight(n(30)) };
+        case 'golden': return { ...lamp({ glow: up(dark ? 14 : 42), size: dark ? 45 : 65, rays: up(dark ? 20 : 45), scene: deep ? up(30) : 0 }), 'fx.bloom': n(30), 'fx.bloomFrom': from, 'fx.bloomSize': 65, 'fx.bloomWarm': 50 };
         case 'dream': return { 'fx.dream': n(60), 'fx.dreamSize': 55, 'fx.bloom': n(28), 'fx.bloomFrom': from, 'fx.bloomSize': 70, 'fx.bloomWarm': 15 };
         case 'night': return { 'fx.bloom': dark ? 38 : n(30), 'fx.bloomFrom': Math.max(from, 72), 'fx.bloomSize': 18, 'fx.bloomWarm': 8, 'fx.stars': dark ? 38 : n(30), 'fx.starsPoints': 3, 'fx.starsLength': 35, 'fx.starsAngle': 15, 'fx.halation': dark ? 40 : n(25) };
-        case 'film': return { 'fx.halation': n(45), 'fx.bloom': n(18), 'fx.bloomFrom': from, 'fx.bloomWarm': 30, 'fx.leak': n(42), 'fx.leakAngle': sun[0] < .5 ? 180 : 0, 'fx.leakHue': 18 };
-        case 'mist': return { 'fx.mist': 40, 'fx.mistFrom': 35, 'fx.mistWarm': 5, 'fx.dream': n(18), 'fx.sunPoint': sun, 'fx.rays': n(45), 'fx.raysLength': 75, 'fx.sunWarm': 25 };
+        case 'film': return { 'fx.halation': n(45), 'fx.bloom': n(18), 'fx.bloomFrom': from, 'fx.bloomWarm': 30, 'fx.leak': n(dark ? 8 : 38), 'fx.leakAngle': sun[0] < .5 ? 180 : 0, 'fx.leakHue': 18 };
+        case 'mist': return { 'fx.mist': 40, 'fx.mistFrom': 35, 'fx.mistWarm': 5, 'fx.dream': n(18), ...lamp({ rays: up(45), length: 75, sat: 15 }) };
         case 'depth': return { 'fx.focusBlur': 55, 'fx.focusRange': 25, 'fx.focus': -1 };
     }
 }

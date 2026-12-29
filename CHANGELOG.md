@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.0
+
+- Automatic light understands the photo. A model on the computer recognises what it is of, among 21 kinds of scene, and light, white balance, presence and noise reduction follow from that: snow stays white, night stays night, fog keeps its veil, a sunset stays warm, and a portrait is measured on the skin. The program says which scene it saw. Color and presence you have set yourself are left alone. In the browser it goes by the photo's light and colors.
+- Presets have their own tab (P): 63 of them in nine categories, with previews on your photo. You can add categories of your own. Icons show which use AI masks, depth, automatic light or effects.
+- A preset replaces your edits instead of adding to them. **Keep my other edits** leaves what the preset does not change.
+- Up to six light sources in one photo, each with its own color, glow, rays and place. The lowest settings are much finer. Photos with the earlier light source look as before.
+- Masks have their settings before you place them: brush size, feather and strength shown on the picture, and color ranges by hand with hue, saturation and brightness.
+- Linear and radial gradients, the point of an object mask, and healing spots can be moved and reshaped at any time.
+- Hold the right mouse button on the picture to see it without edits, or click it to switch.
+- Zooming goes to where the pointer is.
+
 ## v0.2.1
 
 - RAW files without a picture inside, such as many DNG files, have a thumbnail.

@@ -10,11 +10,11 @@ class Segmenter : public QObject {
 public:
   static constexpr int SIZE = 1024; // pictures come in and masks go out as SIZE x SIZE
   struct Job {
-    QString kind;            // subject, background, sky, object or depth
+    QString kind;            // subject, background, sky, object, depth or scene
     QPointF point;           // for objects, 0 to 1
     QByteArray picture;      // RGBA, SIZE x SIZE, stretched to the square
     std::function<void(double, QString)> progress;
-    std::function<void(QByteArray mask, QString error)> done; // one byte a pixel
+    std::function<void(QByteArray mask, QString error)> done; // one byte a pixel; 512 bytes for a scene
     std::shared_ptr<std::atomic_bool> stop = std::make_shared<std::atomic_bool>(false);
   };
   Segmenter(QString models, QObject *parent = nullptr);

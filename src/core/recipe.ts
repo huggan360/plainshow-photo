@@ -34,6 +34,7 @@ export const DEFAULTS: Readonly<Settings> = Object.freeze({
     'blur.amount': 0, 'blur.type': 'soft', 'blur.midpoint': 25, 'blur.feather': 60, 'blur.shape': 0, 'blur.center': [.5, .5], 'blur.angle': 0,
     // The Effects tab. Places are in the original's frame; `fx.depth` is the photo version a depth map was made for.
     'fx.amount': 100, 'fx.depth': '',
+    'fx.lights': [], // see Lamp; the seven after it are how one light was kept before v0.3.0
     'fx.sun': 0, 'fx.sunSize': 40, 'fx.sunWarm': 40, 'fx.sunPoint': [.5, .2], 'fx.rays': 0, 'fx.raysLength': 60, 'fx.relight': 0,
     'fx.bloom': 0, 'fx.bloomFrom': 60, 'fx.bloomSize': 50, 'fx.bloomWarm': 10, 'fx.halation': 0,
     'fx.stars': 0, 'fx.starsLength': 40, 'fx.starsPoints': 2, 'fx.starsAngle': 0,
@@ -120,8 +121,44 @@ export function paste(target: Recipe, clip: Clip, newId: () => string = () => cr
     return { version: VERSION, settings: { ...settings, ...structuredClone(clip.settings) }, masks };
 }
 
+/** What belongs to the photo and not to a look: a preset never touches it. */
+const OWN = ['geometry.', 'heal.', 'lens.'];
+/** What a preset asks to have worked out for each photo. */
+export type Fitted = { light?: Settings; effects?: Settings };
+
+/**
+ * Use a preset. It replaces the edits instead of piling up on them; with `keep`, settings and
+ * masks it says nothing about stay. Light and white balance fitted to the photo are the ground its own
+ * add to; for the rest its own word counts.
+ */
+export function look(target: Recipe, clip: Clip, fitted: Fitted = {}, keep = false, newId: () => string = () => crypto.randomUUID()): Recipe {
+    const kept = Object.fromEntries(Object.entries(target.settings).filter(([key]) => (keep && key !== 'fx.depth') || OWN.some((p) => key.startsWith(p)))), mine = Object.fromEntries(Object.entries(clip.settings).filter(([key]) => key !== 'fx.depth'));
+    const ground = Object.fromEntries(Object.entries(fitted.light ?? {}).filter(([key]) => /^(light|wb)\./.test(key) || mine[key] === undefined).map(([key, value]) => { const most = key === 'light.exposure' ? 5 : 100; return [key, Math.min(most, Math.max(-most, (value as number) + ((mine[key] as number | undefined) ?? 0)))]; }));
+    const next = set({ ...target, settings: kept }, structuredClone({ ...fitted.effects, ...mine, ...ground })), kinds = (mask: Mask) => mask.parts.map((p) => p.kind + p.mode + !!p.invert).join();
+    // Using the same preset twice must not leave its masks twice.
+    const old = keep ? Object.values(target.masks).filter((m) => !clip.masks.some((c) => c.name === m.name && kinds(c) === kinds(m))) : [];
+    const done = paste({ ...next, masks: Object.fromEntries(old.map((m) => [m.id, m])) }, { groups: [], settings: {}, masks: clip.masks }, newId);
+    // The depth of this photo is the same whatever it looks like.
+    return usesDepth(done) && target.settings['fx.depth'] ? { ...done, settings: { ...done.settings, 'fx.depth': target.settings['fx.depth'] } } : done;
+}
+
+/** A light source in the picture. Strengths and size go from 0 to 100, hue is in degrees, and `sat` is how colored it is. */
+export type Lamp = { x: number; y: number; glow: number; size: number; hue: number; sat: number; rays: number; length: number; /** Light it throws on the scene; needs the depth. */ scene: number; off?: boolean };
+export const MAX_LAMPS = 6;
+/** Strength as it is drawn: a slider's first steps are barely visible, also at night. `finer` is the way back. */
+export const strength = (v: number) => (v / 100) ** 2.2, finer = (v: number) => Math.round(Math.max(0, v) ** (1 / 2.2) * 100);
+export const lampSize = (v: number) => .006 + .394 * (v / 100) ** 2;
+/** The lights of an edit. One made before there could be several looks as it did. */
+export function lamps(recipe: Recipe): Lamp[] {
+    const all = recipe.settings['fx.lights'], n = (key: string) => get(recipe, 'fx.' + key) as number; if (Array.isArray(all) && all.length) return all as unknown as Lamp[];
+    if (!(n('sun') > 0 || n('rays') > 0 || n('relight') > 0)) return []; const [x, y] = get(recipe, 'fx.sunPoint') as number[], warm = n('sunWarm') / 100;
+    return [{ x, y, glow: finer(n('sun') / 100), size: Math.round(Math.sqrt((.014 + .28 * n('sunSize') / 100) / .394) * 100), hue: warm < 0 ? 215 : 33, sat: Math.round(warm < 0 ? -warm * 35 : warm * 58), rays: finer(n('rays') / 100), length: n('raysLength'), scene: finer(n('relight') / 100) }];
+}
+/** Settings that hold these lights, and nothing of the old kind. */
+export const withLamps = (all: Lamp[]): Settings => ({ 'fx.lights': all as unknown as Json, ...Object.fromEntries(['sun', 'sunSize', 'sunWarm', 'sunPoint', 'rays', 'raysLength', 'relight'].map((k) => ['fx.' + k, DEFAULTS['fx.' + k]])) });
+
 /** Effects that look at how far away things are. Without a depth map they show nothing. */
-export const usesDepth = (recipe: Recipe) => ['fx.focusBlur', 'fx.mist', 'fx.relight'].some((key) => (get(recipe, key) as number) > 0);
+export const usesDepth = (recipe: Recipe) => ['fx.focusBlur', 'fx.mist'].some((key) => (get(recipe, key) as number) > 0) || lamps(recipe).some((l) => !l.off && l.scene > 0);
 /** The depth map is kept beside the masks under this name. */
 export const DEPTH_MAP = 'depth';
 

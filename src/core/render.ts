@@ -1,5 +1,5 @@
-import { COLORS, DEPTH_MAP, get } from './recipe.ts';
-import type { Mask, MaskPart, Recipe, Settings } from './recipe.ts';
+import { COLORS, DEPTH_MAP, get, lamps, lampSize, MAX_LAMPS, strength } from './recipe.ts';
+import type { Lamp, Mask, MaskPart, Recipe, Settings } from './recipe.ts';
 import { BLUR, DEVELOP, FINISH, INPUT, MASK, VERTEX } from './shaders.ts';
 import { BRIGHT, DEPTH, GLOW } from './fx.ts';
 import { autoFocus } from './auto.ts';
@@ -24,6 +24,11 @@ export const MAX_MASKS = 8, MAX_SPOTS = 32;
 export type Source = { width: number; height: number } & ({ image: TexImageSource } | { linear: Uint16Array; /** Brightest usable value over white, for RAW. */ headroom?: number; /** Tone curve this photo starts from. */ base?: number[][] });
 export type Spot = { x: number; y: number; sx: number; sy: number; r: number; feather: number; clone?: boolean };
 export type Bitmaps = (part: MaskPart) => { data: Uint8Array; width: number; height: number; version: string } | null;
+/** A light's color in linear light, about as bright whatever the color. */
+function tone({ hue, sat }: Lamp): number[] {
+    const rgb = [5, 3, 1].map((k) => { const x = (k + hue / 60) % 6, v = 1 - sat / 100 * Math.max(0, Math.min(x, 4 - x, 1)); return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; });
+    const by = Math.sqrt(Math.max(.12, rgb[0] * .2126 + rgb[1] * .7152 + rgb[2] * .0722)); return rgb.map((v) => v / by);
+}
 export const BLURS = ['soft', 'lens', 'zoom', 'spin', 'motion'] as const;
 type Target = { texture: WebGLTexture; frame: WebGLFramebuffer; width: number; height: number };
 type Uniform = number | boolean | number[] | Float32Array;
@@ -195,14 +200,14 @@ export class Renderer {
             gl.bindFramebuffer(gl.FRAMEBUFFER, from.frame); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
             mask.parts.forEach((part, index) => {
                 const n = (name: string, other: number) => (typeof part.shape[name] === 'number' ? part.shape[name] as number : other);
-                const kind = { linear: 1, radial: 2, color: 3, luminance: 4 }[part.kind as string] ?? 0, bitmap = found[index];
+                const kind = { linear: 1, radial: 2, color: 3, luminance: 4 }[part.kind as string] ?? 0, byHand = kind === 3 && part.shape.hue !== undefined, bitmap = found[index];
                 if (kind === 0 && !bitmap) return; // still being computed
                 const pass = this.use('mask', MASK);
                 pass.bind(0, 'uPrev', from.texture); pass.bind(1, 'uImage', s.texture); pass.bind(2, 'uShape', bitmap ? this.shape(part.id, bitmap) : s.texture);
-                pass.int('uKind', kind); pass.int('uMode', { add: 0, subtract: 1, intersect: 2 }[part.mode]);
+                pass.int('uKind', byHand ? 5 : kind); pass.int('uMode', { add: 0, subtract: 1, intersect: 2 }[part.mode]);
                 pass.set({ uInvert: !!part.invert, uAspect: s.width / s.height,
-                    uA: kind === 1 ? [n('x0', .5), n('y0', 0), n('x1', .5), n('y1', .5)] : kind === 2 ? [n('x', .5), n('y', .5), n('rx', .3), n('ry', .3)] : kind === 3 ? [n('r', 0), n('g', 0), n('b', 0), n('range', .5)] : [n('min', 0), n('max', 1), n('soft', .1), 0],
-                    uB: [n('angle', 0), n('feather', .5), 0, 0] });
+                    uA: byHand ? [n('hue', 0) / 360, n('width', 60) / 360, n('satFrom', .15), n('satTo', 1)] : kind === 1 ? [n('x0', .5), n('y0', 0), n('x1', .5), n('y1', .5)] : kind === 2 ? [n('x', .5), n('y', .5), n('rx', .3), n('ry', .3)] : kind === 3 ? [n('r', 0), n('g', 0), n('b', 0), n('range', .5)] : [n('min', 0), n('max', 1), n('soft', .1), 0],
+                    uB: byHand ? [n('lumFrom', 0), n('lumTo', 1), n('soft', .3), 0] : [n('angle', 0), n('feather', .5), 0, 0] });
                 pass.draw(to); [from, to] = [to, from];
             });
             gl.bindFramebuffer(gl.FRAMEBUFFER, from.frame); gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.maskArray!.texture);
@@ -272,19 +277,21 @@ export class Renderer {
     private effects(recipe: Recipe, bitmaps: Bitmaps, shown: number): Target {
         const gl = this.gl, base = this.developed!, v = (key: string) => (get(recipe, 'fx.' + key) as number) / 100, all = v('amount'), s = this.source!, aspect = s.width / s.height;
         const version = get(recipe, 'fx.depth') as string, found = version ? bitmaps({ id: DEPTH_MAP, kind: 'subject', mode: 'add', shape: {}, computedFor: version }) : null, depth = found?.version === version ? found : null;
-        const near = !!depth && (v('focusBlur') > 0 || v('mist') > 0 || v('relight') > 0), glow = ['bloom', 'halation', 'stars', 'dream', 'sun', 'rays'].some((k) => v(k) > 0);
+        const lights = lamps(recipe).filter((l) => !l.off).slice(0, MAX_LAMPS), scene = lights.filter((l) => l.scene > 0), shining = lights.filter((l) => l.glow > 0 || l.rays > 0);
+        const near = !!depth && (v('focusBlur') > 0 || v('mist') > 0 || scene.length > 0), glow = shining.length > 0 || ['bloom', 'halation', 'stars', 'dream'].some((k) => v(k) > 0);
         if (all <= 0 || (!near && !glow)) { this.free(this.made); this.made = undefined; this.madeKey = ''; return base; }
         // Half the size is four times as fast, and looks the same when no more than that is shown.
         const size = shown <= .5 ? .5 : 1, width = Math.round(s.width * size), height = Math.round(s.height * size);
         const key = JSON.stringify([size, this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth]);
         if (key === this.madeKey && this.made) return this.made;
         this.free(this.made); this.made = undefined;
-        const map = depth ? this.shape(DEPTH_MAP, depth) : s.texture, sun = get(recipe, 'fx.sunPoint') as number[]; let from = base;
+        const map = depth ? this.shape(DEPTH_MAP, depth) : s.texture; let from = base;
         const next = (draw: (to: Target) => void) => { const to = this.target(width, height, gl.RGB10_A2); draw(to); if (from !== base) this.free(from); from = to; };
         if (near) next((to) => {
             const small = this.smaller(from), p = this.use('depth', DEPTH), focus = get(recipe, 'fx.focus') as number;
             p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map);
-            p.set({ uBlur: [v('focusBlur') * all, focus < 0 ? autoFocus(depth!) : focus / 100, v('focusRange')], uMist: [v('mist') * all, v('mistFrom'), v('mistWarm')], uSun: [sun[0], sun[1], v('relight') * all, 0], uSunWarm: v('sunWarm'), uAspect: aspect, uTall: small.height });
+            p.set({ uBlur: [v('focusBlur') * all, focus < 0 ? autoFocus(depth!) : focus / 100, v('focusRange')], uMist: [v('mist') * all, v('mistFrom'), v('mistWarm')], uAspect: aspect, uTall: small.height });
+            p.int('uLamps', scene.length); p.list('uLamp', 3, scene.flatMap((l) => [l.x, l.y, strength(l.scene) * all])); p.list('uTone', 3, scene.flatMap(tone));
             p.draw(to); this.free(small);
         });
         if (glow) next((to) => {
@@ -292,7 +299,8 @@ export class Renderer {
             b.bind(0, 'uImage', small.texture); b.bind(1, 'uDepth', map); b.set({ uFrom: v('bloomFrom'), uDeep: !!depth }); b.draw(bright); this.shrink(bright);
             const p = this.use('glow', GLOW); p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uBright', bright.texture); p.bind(3, 'uDepth', map);
             p.set({ uBloom: [v('bloom') * all, v('bloomSize'), v('bloomWarm')], uDream: [v('dream') * all, v('dreamSize')], uHalo: v('halation') * all, uStars: [v('stars') * all, v('starsLength'), get(recipe, 'fx.starsPoints') as number, v('starsAngle') * 100 * Math.PI / 180],
-                uSun: [sun[0], sun[1], v('sun') * all, v('sunSize')], uSunX: [v('rays') * all, v('raysLength'), v('sunWarm')], uAspect: aspect, uTall: small.height, uDeep: !!depth });
+                uAspect: aspect, uTall: small.height, uDeep: !!depth });
+            p.int('uLamps', shining.length); p.list('uLamp', 4, shining.flatMap((l) => [l.x, l.y, strength(l.glow) * all, lampSize(l.size)])); p.list('uTone', 3, shining.flatMap(tone)); p.list('uRays', 2, shining.flatMap((l) => [strength(l.rays) * all, l.length / 100]));
             p.draw(to); this.free(small); this.free(bright);
         });
         this.made = from; this.madeKey = key; return from;

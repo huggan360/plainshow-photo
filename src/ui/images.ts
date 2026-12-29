@@ -63,13 +63,14 @@ export class Thumbnails {
 }
 
 /** Brush strokes as a picture, in the original's frame. */
-export type Stroke = { size: number; soft: number; erase?: boolean; points: [number, number][] };
+export type Stroke = { size: number; soft: number; /** 0 to 1; missing means full. */ strength?: number; erase?: boolean; points: [number, number][] };
 export function paint(strokes: Stroke[], aspect: number) {
     const W = aspect >= 1 ? 1024 : Math.round(1024 * aspect), H = aspect >= 1 ? Math.round(1024 / aspect) : 1024;
     const context = new OffscreenCanvas(W, H).getContext('2d', { willReadFrequently: true })!;
     context.fillRect(0, 0, W, H); context.lineCap = context.lineJoin = 'round';
     for (const stroke of strokes) {
         const width = Math.max(1, stroke.size * H), soft = width * stroke.soft * .5;
+        context.globalAlpha = stroke.strength ?? 1;
         context.filter = soft > .5 ? `blur(${soft / 2}px)` : 'none';
         context.strokeStyle = stroke.erase ? '#000' : '#fff'; context.lineWidth = Math.max(1, width - soft);
         context.beginPath(); stroke.points.forEach(([x, y], i) => (i ? context.lineTo(x * W, y * H) : context.moveTo(x * W, y * H)));

@@ -17,6 +17,14 @@ export function Slider({ label, value, min = -100, max = 100, step = 1, base = 0
     );
 }
 
+/** Two ends of a range on one track. */
+export function Range({ label, low, high, min = 0, max = 100, track, onChange }: { label: string; low: number; high: number; min?: number; max?: number; track?: string; onChange: (low: number, high: number, done: boolean) => void }) {
+    const at = (v: number) => (v - min) / (max - min) * 100, put = (end: 0 | 1, v: number, done: boolean) => (end ? onChange(low, Math.max(low, v), done) : onChange(Math.min(high, v), high, done));
+    const thumb = (end: 0 | 1) => <input type="range" aria-label={`${label}, ${t(end ? 'To' : 'From')}`} min={min} max={max} value={end ? high : low} onChange={(e) => put(end, Number(e.target.value), false)} onPointerUp={(e) => put(end, Number(e.currentTarget.value), true)} onKeyUp={(e) => put(end, Number(e.currentTarget.value), true)} />;
+    return <div className="pe-slider pe-range"><button type="button" className="pe-slider__label" tabIndex={-1} title={t('Double-click to reset')} onDoubleClick={() => onChange(min, max, true)}>{label}</button><span className="pe-range__value">{low} - {high}</span>
+        <div className="pe-range__track" style={{ '--from': `${at(low)}%`, '--to': `${at(high)}%`, ...(track ? { '--track': track } : {}) } as never}>{thumb(0)}{thumb(1)}</div></div>;
+}
+
 export function Section({ title, edited, open: start = false, onReset, extra, children }: { title: string; edited?: boolean; open?: boolean; onReset?: () => void; /** Tools beside the reset. */ extra?: ReactNode; children: ReactNode }) {
     const [open, setOpen] = useState(start);
     return (

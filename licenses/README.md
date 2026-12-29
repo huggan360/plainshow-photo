@@ -17,4 +17,5 @@ The AI models are not part of this repository or its archives. The program downl
 | skyseg (sky) | MIT | gamut-models |
 | SAM 2.1 tiny (object) | Apache 2.0 | gamut-models |
 | Depth Anything V2 Small (depth) | Apache 2.0 | [onnx-community](https://huggingface.co/onnx-community/depth-anything-v2-small) |
+| CLIP ViT-B/32 (what a photo is of) | MIT, OpenAI | [Xenova](https://huggingface.co/Xenova/clip-vit-base-patch32) |
 | IS-Net (subject, light) | Apache 2.0 | [rembg](https://github.com/danielgatis/rembg/releases) |

@@ -26,6 +26,9 @@ void main(){ float m=0.; vec2 p=uv;
  else if(uKind==1){ vec2 a=vec2(uA.x*uAspect,uA.y),b=vec2(uA.z*uAspect,uA.w),q=vec2(p.x*uAspect,p.y),d=b-a; m=1.-smoothstep(0.,1.,dot(q-a,d)/max(dot(d,d),1e-8)); }
  else if(uKind==2){ vec2 d=(p-uA.xy)*vec2(uAspect,1); float c=cos(uB.x),s=sin(uB.x); d=vec2(c*d.x+s*d.y,-s*d.x+c*d.y)/max(uA.zw,vec2(1e-5)); m=1.-smoothstep(1.-clamp(uB.y,.001,1.),1.,length(d)); }
  else if(uKind==3){ vec3 a=enc(texture(uImage,p).rgb); vec3 ca=a-dot(a,L),cb=uA.rgb-dot(uA.rgb,L); m=1.-smoothstep(uA.w*.35,uA.w*.7+.01,length(ca-cb)+.25*abs(dot(a-uA.rgb,L))); }
+ else if(uKind==5){ vec3 near=vec3(0); for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++) near+=enc(min(texture(uImage,p+vec2(x,y)*vec2(1./uAspect,1)*.0035).rgb,1.)); near/=9.; vec3 a=hsv(near); a.y*=smoothstep(.02,.2,a.z); // color in the near black is noise
+  float l=dot(enc(texture(uImage,p).rgb),L),s=uB.z*.3+.004,far=abs(fract(a.x-uA.x+.5)-.5)-uA.y*.5; // hue middle and width, then from and to
+  m=(uA.y>=.999?1.:1.-smoothstep(0.,uB.z*.12+.004,far))*smoothstep(uA.z-s,uA.z,a.y+.0001)*(1.-smoothstep(uA.w,uA.w+s,a.y-.0001))*smoothstep(uB.x-s,uB.x,l+.0001)*(1.-smoothstep(uB.y,uB.y+s,l-.0001)); }
  else { float l=dot(enc(texture(uImage,p).rgb),L); m=smoothstep(uA.x-uA.z-.001,uA.x,l)*(1.-smoothstep(uA.y,uA.y+uA.z+.001,l)); }
  if(uInvert)m=1.-m; float q=texture(uPrev,p).r; m=uMode==0?max(q,m):uMode==1?q*(1.-m):q*m; o=vec4(m,m,m,1); }`;
 

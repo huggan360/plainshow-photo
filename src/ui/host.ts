@@ -1,5 +1,6 @@
 import type { Preset } from './presets.ts';
 import type { AiKind, Recipe } from '../core/recipe.ts';
+import type { Kinds } from '../core/scene.ts';
 
 export type Photo = { id: string; name: string; mime: string; /** Changes when the original changes. */ version: string };
 export type SaveState = 'saved' | 'queued';
@@ -58,4 +59,6 @@ export interface Host {
     close?(): void;
     /** Finds a subject, sky and so on in the picture, or how far away everything is. Missing where no models can run. */
     segment?(kind: AiKind, image: ImageBitmap, point: [number, number] | null, progress: (part: number, text: string) => void, signal: AbortSignal): Promise<Omit<Bitmap, 'version'>>;
+    /** Recognises what the photo is of, for the automatic light. Missing where no models can run. */
+    scene?(image: ImageBitmap, progress: (part: number, text: string) => void, signal: AbortSignal): Promise<Kinds>;
 }

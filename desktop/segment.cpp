@@ -23,6 +23,8 @@ constexpr File ENCODER{"sam2.1_hiera_tiny_encoder.onnx", "667384d1e686de6828b841
 constexpr File DECODER{"sam2.1_hiera_tiny_decoder.onnx", "c40f5aa7d37b681cd500481a85d44839fd81c93dce1e86271a2c866470d22105", 16519561};
 // How far away everything is: Depth Anything V2 Small, Apache-2.0.
 constexpr File DEPTH{"depth_anything_v2_small_fp16.onnx", "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04", 49642442, "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_fp16.onnx"};
+// Recognises what a photo is of: the picture half of CLIP ViT-B/32, MIT, by OpenAI.
+constexpr File SCENE{"clip_vit_b32_vision_quantized.onnx", "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299", 89117001, "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/6b7c523703ae26e39be4b03774966f8571c7f523/onnx/vision_model_quantized.onnx"};
 const QString LIGHT_SOURCE = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/";
 // What can be used without pushing other programs into swap.
 qint64 freeMemory() {
@@ -223,6 +225,24 @@ struct Segmenter::Models {
       auto map = enlarge(depths.data(), side);
       follow(map, job.picture, 5, false);
       return map;
+    }
+    if (job.kind == "scene") { // 512 numbers around the middle, which the page compares with its scenes
+      fetch(SCENE, job, 0, .8);
+      job.progress(.85, "Recognising the scene");
+      auto &model = session(SCENE);
+      check();
+      constexpr int side = 224;
+      auto data = input(job.picture, side);
+      // This model was trained with slightly different averages.
+      const float mean[] = {.48145466f, .4578275f, .40821073f}, spread[] = {.26862954f, .26130258f, .27577711f}, m[] = {.485f, .456f, .406f}, s[] = {.229f, .224f, .225f};
+      for (size_t i = 0; i < data.size(); ++i) { const size_t c = i / (side * side); data[i] = (data[i] * s[c] + m[c] - mean[c]) / spread[c]; }
+      auto seen = floats(infer(model, data, side)[0]);
+      check();
+      if (seen.size() != 512) throw Problem{"The model gave an unexpected answer."};
+      float most = 1e-6f;
+      for (float v : seen) most = std::max(most, std::abs(v));
+      for (auto &v : seen) v = v / most / 2 + .5f;
+      return seen;
     }
     if (job.kind == "object") {
       fetch(ENCODER, job, 0, .4);

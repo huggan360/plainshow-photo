@@ -1,3 +1,4 @@
+import { recognise } from '../core/scene.ts';
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { joinPresets } from '../core/auto.ts';
@@ -46,8 +47,9 @@ async function answer(path: string, body: Blob | string) {
 const listeners = new Map<string, (part: number, text: string) => void>();
 Object.assign(window, { segmentProgress: ([job, part, text]: [string, number, string]) => listeners.get(job)?.(part, t(text)) });
 const id = (photo: Photo) => encodeURIComponent(photo.id);
-const segment: Host['segment'] = async (kind, image, point, progress, signal) => {
-    // The models look at a square; the mask is stretched back over the photo.
+/** Sends the photo to a model on this computer and gives back its answer, `size` bytes. */
+async function model(kind: string, image: ImageBitmap, point: [number, number] | null, progress: (part: number, text: string) => void, signal: AbortSignal, size: number) {
+    // The models look at a square; a mask is stretched back over the photo.
     const context = new OffscreenCanvas(1024, 1024).getContext('2d', { willReadFrequently: true })!, job = crypto.randomUUID();
     context.imageSmoothingQuality = 'high'; context.drawImage(image, 0, 0, 1024, 1024); image.close();
     const stop = () => void call('stop/' + job, 'x').catch(() => undefined);
@@ -55,12 +57,14 @@ const segment: Host['segment'] = async (kind, image, point, progress, signal) =>
     try {
         const response = await call(`segment/${job}/${kind}/${point?.[0] ?? 0}/${point?.[1] ?? 0}`, new Blob([context.getImageData(0, 0, 1024, 1024).data]));
         const data = new Uint8Array(await response.arrayBuffer());
-        if (data.length !== 1024 * 1024) throw new Error(t((JSON.parse(new TextDecoder().decode(data)) as { message: string }).message));
-        return { data, width: 1024, height: 1024 };
+        if (data.length !== size) throw new Error(t((JSON.parse(new TextDecoder().decode(data)) as { message: string }).message));
+        return data;
     } finally { listeners.delete(job); signal.removeEventListener('abort', stop); }
-};
+}
+const segment: Host['segment'] = async (kind, image, point, progress, signal) => ({ data: await model(kind, image, point, progress, signal, 1024 * 1024), width: 1024, height: 1024 });
+const scene: Host['scene'] = async (image, progress, signal) => recognise(await model('scene', image, null, progress, signal, 512));
 const local: Host = {
-    title: 'PlainShow Photo', places: ['copy', 'replace'], segment,
+    title: 'PlainShow Photo', places: ['copy', 'replace'], segment, scene,
     photos: async () => (await call('photos')).json(),
     bytes: async (photo) => new Uint8Array(await (await call('file/' + id(photo))).arrayBuffer()),
     loadEdit: async (photo) => (await call('edit/' + id(photo))).json() as Promise<Recipe | null>,
@@ -142,7 +146,7 @@ function App({ first, setup }: { first: Account; setup: Setup }) {
         account: { name: account.signedIn ? `${account.user}, ${account.server.replace(/^https?:\/\//, '')}` : t('Not signed in'), signedIn: account.signedIn, change: async () => { if (account.signedIn) { await answer('sign-out', 'x'); setView({ at: 'local' }); } else browse(); } },
     }), [files, looks, account, browse, shelf, who]);
     const here = useMemo<Host>(() => ({ ...local, places: who ? ['copy', 'replace', 'cloud'] : ['copy', 'replace'], cloud: browse, ...program, save: (photo, file, as) => (as.where === 'cloud' && server ? server.cloud.upload(as.name, file) : local.save(photo, file, as)) }), [who, server, program]);
-    const there = useMemo<Host | null>(() => (view.at === 'cloud' && server?.key === key ? cloudHost(server.cloud, view.ids, (name, file) => answer('download/' + encodeURIComponent(name), file), { segment, close: browse, cloud: browse, open: local.open, ...program }) : null), [view, server, key, program]);
+    const there = useMemo<Host | null>(() => (view.at === 'cloud' && server?.key === key ? cloudHost(server.cloud, view.ids, (name, file) => answer('download/' + encodeURIComponent(name), file), { segment, scene, close: browse, cloud: browse, open: local.open, ...program }) : null), [view, server, key, program]);
     if (view.at === 'local') return <Editor key="local" host={here} start={start} opened={opened} viewer={look} />;
     // A link can point at another Cloud than the one signed in to; its ids mean nothing here.
     const elsewhere = view.at === 'cloud' && asked !== '' && account.signedIn && asked !== account.server;
