@@ -301,7 +301,7 @@ class Edits {
                 $node = $in->get($name); // another request made it just now
             }
         }
-        return $node instanceof Folder ? $node : throw new RuntimeException('The edits have no folder.');
+        return $node instanceof Folder ? $node : throw new RuntimeException('These edits could not be read.');
     }
 
     private function write(Folder|ISimpleFolder $folder, string $name, string $content): void {
