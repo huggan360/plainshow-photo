@@ -43,11 +43,11 @@ using Plane = std::vector<float>;
 // The picture at size x size as the three normalised planes these models were trained on.
 Plane input(const QByteArray &rgba, int size, bool light = false) {
   QImage image(reinterpret_cast<const uchar *>(rgba.constData()), N, N, N * 4, QImage::Format_RGBX8888);
-  auto small = size == N ? image : image.scaled(size, size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGBX8888);
+  auto scaled = size == N ? image : image.scaled(size, size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGBX8888);
   const float mean[] = {light ? .5f : .485f, light ? .5f : .456f, light ? .5f : .406f}, spread[] = {light ? 1.f : .229f, light ? 1.f : .224f, light ? 1.f : .225f};
   Plane out(size_t(3) * size * size);
   for (int y = 0; y < size; ++y) {
-    auto line = small.constScanLine(y);
+    auto line = scaled.constScanLine(y);
     for (int x = 0; x < size; ++x)
       for (int c = 0; c < 3; ++c) out[(size_t(c) * size + y) * size + x] = (line[x * 4 + c] / 255.f - mean[c]) / spread[c];
   }

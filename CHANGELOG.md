@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.1
+
+- The Windows program builds.
+
 ## v0.1.0
 
 - The first version: a photo editor for the computer and for PlainShow Cloud, with RAW files, masks, AI masks on the computer, copying edits to many photos, presets, and edits that sync between devices and work without a connection.
