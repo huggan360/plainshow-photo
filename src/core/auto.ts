@@ -10,24 +10,45 @@ export function levels(image: Picture) {
     return (part: number) => { let sum = 0; for (let i = 0; i < 256; i++) { sum += bins[i]; if (sum >= part * n && sum > 0) return i / 255; } return 1; };
 }
 
+/** As `levels`, but what matters counts: the middle more than the edges, and a blown-out sky hardly at all. */
+function subject(image: Picture) {
+    const bins = new Float32Array(256), { data, width: w, height: h } = image; let n = 0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4; if (!data[i + 3]) continue; const v = (data[i] * .2126 + data[i + 1] * .7152 + data[i + 2] * .0722) / 255, dx = x / w - .5, dy = y / h - .54;
+        const weight = (.25 + Math.exp(-(dx * dx + dy * dy) * 7)) * (1 - .9 * clamp((v - .8) / .14, 0, 1)); bins[Math.round(v * 255)] += weight; n += weight;
+    }
+    return (part: number) => { let sum = 0; for (let i = 0; i < 256; i++) { sum += bins[i]; if (sum >= part * n && sum > 0) return i / 255; } return 1; };
+}
+
 /**
- * Light settings that suit this photo. `look` develops it with the settings so far, so each step
- * reacts to what the one before really did: exposure first, then the bright and dark ends.
+ * Light settings that suit this photo. `look` develops it with the settings so far. Each slider is
+ * found by trying: it moves until the picture itself measures right, so RAW files, flat scans and
+ * photos with a strong sky all end up where they should, whatever the slider does to them.
  */
 export function autoLight(look: (settings: Settings) => Picture): Settings {
-    const none: Settings = { 'light.exposure': 0, 'light.contrast': 0, 'light.highlights': 0, 'light.shadows': 0, 'light.whites': 0, 'light.blacks': 0 };
-    const at = levels(look(none)), middle = at(.5), top = at(.98);
-    // A night or a stage stays dark: the darker the photo, the smaller the share of the way it goes.
-    const target = .44, way = clamp(.15 + middle * 1.6, .15, .6);
-    let exposure = clamp(Math.log2(linear(target) / Math.max(linear(middle), 1e-3)) * way, -1.4, clamp(.6 + middle * 3, .6, 1.8));
-    if (exposure > 0 && top > .9) exposure *= clamp((1.06 - top) / .16, .25, 1); // little room above
-    const out: Settings = { ...none, 'light.exposure': Math.round(exposure * 20) / 20 };
-    let now = levels(look(out));
-    out['light.highlights'] = -whole(clamp((now(.97) - .8) * 330, 0, 70)); out['light.shadows'] = whole(clamp((.2 - now(.1)) * 260 * (middle < .12 ? .6 : 1), 0, 55));
-    now = levels(look(out));
-    out['light.whites'] = whole(clamp((.965 - now(.995)) * 170, -30, 45)); out['light.blacks'] = -whole(clamp((now(.005) - .02) * 260, 0, 40));
-    now = levels(look(out));
-    out['light.contrast'] = whole(clamp((.62 - (now(.92) - now(.08))) * 70, -8, 26));
+    const out: Settings = { 'light.exposure': 0, 'light.contrast': 0, 'light.highlights': 0, 'light.shadows': 0, 'light.whites': 0, 'light.blacks': 0, 'presence.vibrance': 0 };
+    /** Moves a slider until `measure`, which rises with it, reaches the goal. */
+    const solve = (key: string, low: number, high: number, goal: number, measure: (image: Picture) => number, round = 1) => {
+        for (let i = 0; i < 6; i++) { const mid = (low + high) / 2; if (measure(look({ ...out, [key]: mid })) < goal) low = mid; else high = mid; }
+        out[key] = Number((Math.round((low + high) / 2 / round) * round).toFixed(2)) + 0;
+    };
+    const first = look(out), middle = subject(first)(.5), all = levels(first), night = clamp((.4 - middle) / .22, 0, 1) * clamp((.55 - all(.75)) / .25, 0, 1);
+    // Night stays night: it is lifted a little. Everything else moves most of the way to a good middle.
+    const goal = middle < .46 ? middle + (.46 - middle) * (.78 - .48 * night) : middle > .54 ? middle - (middle - .54) * .4 : middle;
+    solve('light.exposure', -1, 2.2 - .9 * night, goal, (i) => subject(i)(.5), .05);
+    if (Math.abs(out['light.exposure'] as number) < .1) out['light.exposure'] = 0;
+    // Bright parts get their drawing back, dark parts open up; neither may turn grey.
+    if (levels(look(out))(.94) > .88) solve('light.highlights', -75, 0, .88, (i) => levels(i)(.94));
+    const dark = .115 - .06 * night; if (subject(look(out))(.12) < dark) solve('light.shadows', 0, 55 - 25 * night, dark, (i) => subject(i)(.12));
+    solve('light.whites', -10, 40, .965, (i) => levels(i)(.99)); solve('light.blacks', -20, 8, .025, (i) => levels(i)(.01));
+    const now = levels(look(out)), spread = now(.9) - now(.1); out['light.contrast'] = whole(clamp((.68 - spread) * 45, 0, 18) * (1 - .6 * night));
+    solve('light.exposure', (out['light.exposure'] as number) - .4, (out['light.exposure'] as number) + .4, goal, (i) => subject(i)(.5), .05); // the others moved the middle
+    // Brightening never burns out what still had drawing.
+    const burnt = (i: Picture) => { let n = 0; for (let k = 0; k < i.data.length; k += 4) if (Math.min(i.data[k], i.data[k + 1], i.data[k + 2]) > 249) n++; return n / (i.width * i.height); }, before = burnt(first);
+    for (let i = 0; i < 6 && burnt(look(out)) > before + .012; i++) { if ((out['light.whites'] as number) > 0) out['light.whites'] = Math.max(0, (out['light.whites'] as number) - 12); else out['light.exposure'] = Number(((out['light.exposure'] as number) - .1).toFixed(2)); }
+    // A dull photo gets some color, a colorful one is left alone.
+    const image = look(out); let color = 0, n = 0; for (let i = 0; i < image.data.length; i += 16) { const [r, g, b] = [image.data[i], image.data[i + 1], image.data[i + 2]]; color += Math.max(r, g, b) - Math.min(r, g, b); n++; }
+    out['presence.vibrance'] = whole(clamp(24 - color / Math.max(1, n) * .22, 0, 18));
     return out;
 }
 

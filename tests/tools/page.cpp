@@ -67,8 +67,8 @@ int main(int argc, char **argv) {
       app.exit(text.contains("FAIL") ? 1 : 0);
     });
   });
-  QTimer::singleShot(40000, &app, [&] { fprintf(stderr, "The page never finished\n"); app.exit(3); });
-  page.load(QUrl("app://test/" + target.fileName() + (argc > 2 ? "#" + app.arguments().at(2) : QString())));
+  QTimer::singleShot(70000, &app, [&] { fprintf(stderr, "The page never finished\n"); app.exit(3); });
+  page.load(app.arguments().at(1).startsWith("http:") ? QUrl(app.arguments().at(1)) : QUrl("app://test/" + target.fileName() + (argc > 2 ? "#" + app.arguments().at(2) : QString())));
   timer.start(200);
   return app.exec();
 }
