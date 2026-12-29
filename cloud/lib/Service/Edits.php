@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace OCA\PlainShowPhoto\Service;
 
+use OC\User\NoUserException;
 use OCA\PlainShow\Service\Albums;
 use OCP\DB\Exception as DbException;
 use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\Files\File;
+use OCP\Files\Folder;
 use OCP\Files\IAppData;
 use OCP\Files\IRootFolder;
 use OCP\Files\NotFoundException;
+use OCP\Files\SimpleFS\ISimpleFile;
 use OCP\Files\SimpleFS\ISimpleFolder;
 use OCP\IDBConnection;
 use RuntimeException;
@@ -20,9 +23,15 @@ use Throwable;
  * Photo edits: a recipe (JSON) per file with a revision that goes up on every
  * save, the AI masks it uses and a finished preview, all made by the person's
  * own device. The original file is not touched.
+ *
+ * Everything lies with the photo's owner in Cloud's data folder, next to their
+ * files: <owner>/photo_edits/<file id>/. The database only holds the revision
+ * and where the recipe is ("<owner>/<name>.json"). Photos on storage without an
+ * owner's folder use the app's own data folder ("/<name>.json").
  */
 class Edits {
     public const MAX_RECIPE = 4 * 1024 * 1024;
+    public const FOLDER = 'photo_edits';
     private const TABLE = 'plainshow_photo_edits';
 
     public function __construct(
@@ -57,13 +66,19 @@ class Edits {
 
     /** @return array{revision: int, recipe: mixed, preview: int} revision 0 without edits */
     public function get(int $fileId): array {
-        $q = $this->db->getQueryBuilder();
-        $row = $q->select('revision', 'recipe', 'preview')->from(self::TABLE)
-            ->where($q->expr()->eq('file_id', $q->createNamedParameter($fileId, IQueryBuilder::PARAM_INT)))
-            ->executeQuery()->fetchAssociative();
-        // Objects stay objects: an empty {} must not come back as [].
-        return $row === false ? ['revision' => 0, 'recipe' => null, 'preview' => 0]
-            : ['revision' => (int)$row['revision'], 'recipe' => json_decode((string)$row['recipe']), 'preview' => (int)$row['preview']];
+        // Another device may save between the two reads, which replaces the recipe's file.
+        for ($try = 0; $try < 3; $try++) {
+            $row = $this->row($fileId);
+            if ($row === null) {
+                return ['revision' => 0, 'recipe' => null, 'preview' => 0];
+            }
+            $recipe = str_starts_with($row['recipe'], '{') ? $row['recipe'] : $this->read($fileId, basename($row['recipe']), $row);
+            if ($recipe !== null) {
+                // Objects stay objects: an empty {} must not come back as [].
+                return ['revision' => $row['revision'], 'recipe' => json_decode($recipe), 'preview' => $row['preview']];
+            }
+        }
+        throw new RuntimeException('These edits could not be read.');
     }
 
     /**
@@ -75,33 +90,53 @@ class Edits {
         if (!is_object($decoded) || !is_object($decoded->settings ?? null) || !is_object($decoded->masks ?? null)) {
             throw new RuntimeException('These edits could not be read.');
         }
+        $before = $this->row($fileId);
+        if (($before['revision'] ?? 0) !== $base) {
+            return null;
+        }
+        $owner = $this->follow($fileId, $before);
+        // A new name each time: two devices saving at once never write the same file.
+        $name = bin2hex(random_bytes(8)) . '.json';
+        $this->write($this->folder($owner, $fileId, true), $name, $recipe);
+        $saved = false;
+        try {
+            $saved = $this->point($fileId, $base, "$owner/$name");
+        } finally {
+            $old = $saved ? ($before['recipe'] ?? '{') : $name;
+            if (!str_starts_with($old, '{')) {
+                $this->drop($fileId, basename($old), $before);
+            }
+        }
+        return $saved ? $base + 1 : null;
+    }
+
+    /** Makes a stored recipe the next revision, unless another device was first. */
+    private function point(int $fileId, int $base, string $place): bool {
+        $q = $this->db->getQueryBuilder();
         if ($base === 0) {
-            $q = $this->db->getQueryBuilder();
             try {
                 $q->insert(self::TABLE)->values([
                     'file_id' => $q->createNamedParameter($fileId, IQueryBuilder::PARAM_INT),
                     'revision' => $q->createNamedParameter(1, IQueryBuilder::PARAM_INT),
-                    'recipe' => $q->createNamedParameter($recipe),
+                    'recipe' => $q->createNamedParameter($place),
                     'changed' => $q->createNamedParameter(time(), IQueryBuilder::PARAM_INT),
                     'preview' => $q->createNamedParameter(0, IQueryBuilder::PARAM_INT),
                 ])->executeStatement();
-                return 1;
+                return true;
             } catch (DbException $error) {
                 if ($error->getReason() === DbException::REASON_UNIQUE_CONSTRAINT_VIOLATION) {
-                    return null;
+                    return false;
                 }
                 throw $error;
             }
         }
-        $q = $this->db->getQueryBuilder();
-        $written = $q->update(self::TABLE)
+        return $q->update(self::TABLE)
             ->set('revision', $q->createNamedParameter($base + 1, IQueryBuilder::PARAM_INT))
-            ->set('recipe', $q->createNamedParameter($recipe))
+            ->set('recipe', $q->createNamedParameter($place))
             ->set('changed', $q->createNamedParameter(time(), IQueryBuilder::PARAM_INT))
             ->where($q->expr()->eq('file_id', $q->createNamedParameter($fileId, IQueryBuilder::PARAM_INT)))
             ->andWhere($q->expr()->eq('revision', $q->createNamedParameter($base, IQueryBuilder::PARAM_INT)))
-            ->executeStatement();
-        return $written === 1 ? $base + 1 : null;
+            ->executeStatement() === 1;
     }
 
     /**
@@ -127,7 +162,7 @@ class Edits {
     /** Back to no edits, as a new revision so every device notices. */
     public function clear(int $fileId): void {
         do {
-            $now = $this->get($fileId)['revision'];
+            $now = $this->row($fileId)['revision'] ?? 0;
         } while ($now > 0 && $this->save($fileId, $now, '{"version":1,"settings":{},"masks":{}}') === null);
         $q = $this->db->getQueryBuilder();
         $q->update(self::TABLE)->set('preview', $q->createNamedParameter(0, IQueryBuilder::PARAM_INT))
@@ -139,7 +174,7 @@ class Edits {
         if (!str_starts_with($jpeg, "\xff\xd8\xff") || strlen($jpeg) > 12 * 1024 * 1024) {
             throw new RuntimeException('The preview could not be read.');
         }
-        if ($this->get($fileId)['revision'] !== $revision) {
+        if (($this->row($fileId)['revision'] ?? 0) !== $revision) {
             return false;
         }
         $this->put($fileId, $small ? 'small.jpg' : 'preview.jpg', $jpeg);
@@ -154,7 +189,7 @@ class Edits {
     }
 
     public function preview(int $fileId, bool $small = false): ?string {
-        return $this->get($fileId)['preview'] > 0 ? $this->read($fileId, $small ? 'small.jpg' : 'preview.jpg') : null;
+        return ($this->row($fileId)['preview'] ?? 0) > 0 ? $this->read($fileId, $small ? 'small.jpg' : 'preview.jpg') : null;
     }
 
     public function saveMask(int $fileId, string $part, string $png): void {
@@ -178,35 +213,137 @@ class Edits {
         if ($alive !== false) {
             return;
         }
+        $row = $this->row($fileId);
         $q = $this->db->getQueryBuilder();
         $had = $q->delete(self::TABLE)->where($q->expr()->eq('file_id', $q->createNamedParameter($fileId, IQueryBuilder::PARAM_INT)))->executeStatement();
         if ($had > 0) {
-            try {
-                $this->data->getFolder((string)$fileId)->delete();
-            } catch (Throwable) {
-                // It had no masks or preview.
+            foreach ($this->places($fileId, $row) as $owner) {
+                try {
+                    $this->folder($owner, $fileId)?->delete();
+                } catch (Throwable) {
+                    // Gone already, together with its owner.
+                }
             }
         }
     }
 
-    private function folder(int $fileId): ISimpleFolder {
+    /** @return array{revision: int, recipe: string, preview: int}|null */
+    private function row(int $fileId): ?array {
+        $q = $this->db->getQueryBuilder();
+        $row = $q->select('revision', 'recipe', 'preview')->from(self::TABLE)
+            ->where($q->expr()->eq('file_id', $q->createNamedParameter($fileId, IQueryBuilder::PARAM_INT)))
+            ->executeQuery()->fetchAssociative();
+        return $row === false ? null : ['revision' => (int)$row['revision'], 'recipe' => (string)$row['recipe'], 'preview' => (int)$row['preview']];
+    }
+
+    /** Whose folder the photo itself is in, or '' when it is on another storage. */
+    private function owner(int $fileId): string {
+        $q = $this->db->getQueryBuilder();
+        $storage = (string)$q->select('s.id')->from('filecache', 'f')
+            ->innerJoin('f', 'storages', 's', $q->expr()->eq('f.storage', 's.numeric_id'))
+            ->where($q->expr()->eq('f.fileid', $q->createNamedParameter($fileId, IQueryBuilder::PARAM_INT)))
+            ->executeQuery()->fetchOne();
+        return str_starts_with($storage, 'home::') ? substr($storage, 6) : '';
+    }
+
+    /**
+     * The folders to look in: where the recipe is, the owner's, and the app's
+     * own data folder (which version 0.1.1 used for everything).
+     *
+     * @return list<string>
+     */
+    private function places(int $fileId, ?array $row): array {
+        $stored = $row !== null && !str_starts_with($row['recipe'], '{') ? [explode('/', $row['recipe'], 2)[0]] : [];
+        return array_values(array_unique([...$stored, $this->owner($fileId), '']));
+    }
+
+    /** Where to save now. The edits move along when the photo got another owner. */
+    private function follow(int $fileId, ?array $row): string {
+        $owner = $this->owner($fileId);
+        $last = $this->places($fileId, $row)[0];
+        if ($owner === '' || $last === '' || $last === $owner) {
+            return $owner;
+        }
+        try {
+            $from = $this->folder($last, $fileId);
+            if ($from instanceof Folder && $this->folder($owner, $fileId) === null) {
+                $this->child($this->root->getUserFolder($owner)->getParent(), self::FOLDER, true);
+                $from->move("/$owner/" . self::FOLDER . "/$fileId");
+            }
+            return $owner;
+        } catch (Throwable) {
+            return $last;
+        }
+    }
+
+    private function folder(string $owner, int $fileId, bool $make = false): Folder|ISimpleFolder|null {
+        if ($owner !== '') {
+            $all = $this->child($this->root->getUserFolder($owner)->getParent(), self::FOLDER, $make);
+            return $all === null ? null : $this->child($all, (string)$fileId, $make);
+        }
         try {
             return $this->data->getFolder((string)$fileId);
         } catch (NotFoundException) {
-            return $this->data->newFolder((string)$fileId);
+            return $make ? $this->data->newFolder((string)$fileId) : null;
+        }
+    }
+
+    private function child(Folder $in, string $name, bool $make): ?Folder {
+        try {
+            $node = $in->get($name);
+        } catch (NotFoundException) {
+            if (!$make) {
+                return null;
+            }
+            try {
+                $node = $in->newFolder($name);
+            } catch (Throwable) {
+                $node = $in->get($name); // another request made it just now
+            }
+        }
+        return $node instanceof Folder ? $node : throw new RuntimeException('The edits have no folder.');
+    }
+
+    private function write(Folder|ISimpleFolder $folder, string $name, string $content): void {
+        if ($folder instanceof Folder) {
+            $folder->nodeExists($name) ? $folder->get($name)->putContent($content) : $folder->newFile($name, $content);
+        } else {
+            $folder->fileExists($name) ? $folder->getFile($name)->putContent($content) : $folder->newFile($name, $content);
         }
     }
 
     private function put(int $fileId, string $name, string $content): void {
-        $folder = $this->folder($fileId);
-        $folder->fileExists($name) ? $folder->getFile($name)->putContent($content) : $folder->newFile($name, $content);
+        $this->write($this->folder($this->follow($fileId, $this->row($fileId)), $fileId, true), $name, $content);
     }
 
-    private function read(int $fileId, string $name): ?string {
+    private function file(int $fileId, string $name, ?array $row): File|ISimpleFile|null {
+        foreach ($this->places($fileId, $row) as $owner) {
+            try {
+                $folder = $this->folder($owner, $fileId);
+                $file = $folder instanceof Folder ? $folder->get($name) : $folder?->getFile($name);
+                if ($file instanceof File || $file instanceof ISimpleFile) {
+                    return $file;
+                }
+            } catch (NotFoundException|NoUserException) {
+                // Not here: look in the next place.
+            }
+        }
+        return null;
+    }
+
+    private function read(int $fileId, string $name, ?array $row = null): ?string {
         try {
-            return $this->data->getFolder((string)$fileId)->getFile($name)->getContent();
+            return $this->file($fileId, $name, $row ?? $this->row($fileId))?->getContent();
         } catch (NotFoundException) {
             return null;
+        }
+    }
+
+    /** An old recipe that stays behind does no harm, so this never stops a save. */
+    private function drop(int $fileId, string $name, ?array $row): void {
+        try {
+            $this->file($fileId, $name, $row)?->delete();
+        } catch (Throwable) {
         }
     }
 }

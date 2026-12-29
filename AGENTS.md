@@ -17,6 +17,8 @@ photos only through `Host` (`src/ui/host.ts`): `src/app` is the program's,
 - An edit holds only values that differ from the defaults. Two devices' edits
   are merged per setting (`merge` in `recipe.ts`); the server answers 409 with
   the newest edit when it has moved on.
+- On the server an edit's recipe, masks and previews are files in `<owner>/photo_edits/<file id>/` in Cloud's data folder (`Service/Edits.php`);
+  the database only holds the revision and the recipe's place.
 - AI masks are found where models can run and stored as PNG beside the edit.
   `computedFor` says which version of the photo a mask belongs to; pasting
   clears it, which is what queues the mask to be found again.

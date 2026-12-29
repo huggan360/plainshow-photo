@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.2
+
+- In Cloud, edits, masks and previews are kept in the photo owner's own folder in Cloud's data folder (`<user>/photo_edits/<photo>/`), on the same drive as the files. The database only holds a small index. Edits from earlier versions keep working and move over the next time they are saved.
+- Only Cloud's part changed; the program for the computer is the same as v0.1.1.
+
 ## v0.1.1
 
 - The Windows program builds.
