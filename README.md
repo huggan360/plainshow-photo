@@ -66,6 +66,7 @@ The interface in `dist/` and `cloud/js/` is committed. After changing `src/` or 
 git clone --branch vX.Y.Z https://github.com/huggan360/plainshow-photo.git <folder beside Cloud>/plainshow-photo
 ln -s <that folder>/plainshow-photo/cloud <Cloud>/custom_apps/plainshow_photo
 sudo -u www-data php <Cloud>/occ app:enable plainshow_photo
+cd /srv/plainshow/core/current && php artisan config:cache   # so Core lists it under Updates
 ```
 
 After that it is listed under Updates. It needs a Cloud release with the pen (v1.15.0). The server does no image work: browsers and the program develop the photos and upload the finished previews.
