@@ -213,9 +213,9 @@ int main(int argc, char **argv) {
   cloud.changed = [&] { page->runJavaScript("window.cloudChanged?.(" + QString::fromUtf8(json(cloud.state())) + ")"); };
   cloud.start();
   const Library::Shelf shelf{(drive.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::CacheLocation) : data) + "/thumbnails"};
-  QThreadPool small;
+  QThreadPool copies;
   small.setMaxThreadCount(std::clamp(QThread::idealThreadCount() / 2, 1, 4));
-  small.start([shelf] { shelf.tidy(); });
+  copies.start([shelf] { shelf.tidy(); });
   files.get = [&](QStringList path, QWebEngineUrlRequestJob *job) {
     const auto what = path.value(0), id = path.value(1);
     if (what == "account") return Server::reply(job, "application/json", json(cloud.state())), true;
@@ -238,7 +238,7 @@ int main(int argc, char **argv) {
     if (what == "small") { // small/<id>: a small copy, or nothing when only the page can read the photo
       const auto path = library.path(id);
       if (path.isEmpty()) return false;
-      small.start([path, shelf, job = QPointer(job), &window] {
+      copies.start([path, shelf, job = QPointer(job), &window] {
         const auto key = path + "|" + Library::version(QFileInfo(path));
         auto jpeg = shelf.get(key);
         if (jpeg.isEmpty()) {
