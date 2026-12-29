@@ -214,7 +214,7 @@ int main(int argc, char **argv) {
   cloud.start();
   const Library::Shelf shelf{(drive.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::CacheLocation) : data) + "/thumbnails"};
   QThreadPool copies;
-  small.setMaxThreadCount(std::clamp(QThread::idealThreadCount() / 2, 1, 4));
+  copies.setMaxThreadCount(std::clamp(QThread::idealThreadCount() / 2, 1, 4));
   copies.start([shelf] { shelf.tidy(); });
   files.get = [&](QStringList path, QWebEngineUrlRequestJob *job) {
     const auto what = path.value(0), id = path.value(1);
