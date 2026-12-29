@@ -211,16 +211,16 @@ struct Segmenter::Models {
       check();
       constexpr int side = 518;
       auto data = input(job.picture, side);
-      auto far = floats(infer(model, data, side)[0]);
+      auto depths = floats(infer(model, data, side)[0]);
       check();
-      if (far.size() != size_t(side) * side) throw Problem{"The model gave an unexpected answer."};
+      if (depths.size() != size_t(side) * side) throw Problem{"The model gave an unexpected answer."};
       // A few odd points must not squeeze all the rest together.
-      auto sorted = far;
+      auto sorted = depths;
       std::sort(sorted.begin(), sorted.end());
       const float low = sorted[sorted.size() / 200], range = std::max(sorted[sorted.size() - 1 - sorted.size() / 200] - low, 1e-4f);
-      for (auto &v : far) v = std::clamp((v - low) / range, 0.f, 1.f);
+      for (auto &v : depths) v = std::clamp((v - low) / range, 0.f, 1.f);
       job.progress(.9, "Following the edges");
-      auto map = enlarge(far.data(), side);
+      auto map = enlarge(depths.data(), side);
       follow(map, job.picture, 5, false);
       return map;
     }
