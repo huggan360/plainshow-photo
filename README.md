@@ -68,7 +68,7 @@ ln -s <that folder>/plainshow-photo/cloud <Cloud>/custom_apps/plainshow_photo
 sudo -u www-data php <Cloud>/occ app:enable plainshow_photo
 ```
 
-After that it is listed under Updates. It needs a Cloud release with the pen (v1.13.0). The server does no image work: browsers and the program develop the photos and upload the finished previews.
+After that it is listed under Updates. It needs a Cloud release with the pen (v1.15.0). The server does no image work: browsers and the program develop the photos and upload the finished previews.
 
 ## License
 
