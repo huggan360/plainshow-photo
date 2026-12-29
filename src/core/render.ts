@@ -269,16 +269,18 @@ export class Renderer {
     private smaller(from: Target) { const to = this.mips(from), copy = this.use('input', INPUT); copy.bind(0, 'uImage', from.texture); copy.set({ uLinear: true, uScale: 1 }); copy.draw(to); return this.shrink(to); }
 
     /** The Effects tab, between developing and cropping. Only drawn again when something it uses changed. */
-    private effects(recipe: Recipe, bitmaps: Bitmaps): Target {
+    private effects(recipe: Recipe, bitmaps: Bitmaps, shown: number): Target {
         const gl = this.gl, base = this.developed!, v = (key: string) => (get(recipe, 'fx.' + key) as number) / 100, all = v('amount'), s = this.source!, aspect = s.width / s.height;
         const version = get(recipe, 'fx.depth') as string, found = version ? bitmaps({ id: DEPTH_MAP, kind: 'subject', mode: 'add', shape: {}, computedFor: version }) : null, depth = found?.version === version ? found : null;
         const near = !!depth && (v('focusBlur') > 0 || v('mist') > 0 || v('relight') > 0), glow = ['bloom', 'halation', 'stars', 'dream', 'sun', 'rays'].some((k) => v(k) > 0);
         if (all <= 0 || (!near && !glow)) { this.free(this.made); this.made = undefined; this.madeKey = ''; return base; }
-        const key = JSON.stringify([this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth]);
+        // Half the size is four times as fast, and looks the same when no more than that is shown.
+        const size = shown <= .5 ? .5 : 1, width = Math.round(s.width * size), height = Math.round(s.height * size);
+        const key = JSON.stringify([size, this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth]);
         if (key === this.madeKey && this.made) return this.made;
         this.free(this.made); this.made = undefined;
         const map = depth ? this.shape(DEPTH_MAP, depth) : s.texture, sun = get(recipe, 'fx.sunPoint') as number[]; let from = base;
-        const next = (draw: (to: Target) => void) => { const to = this.target(s.width, s.height, gl.RGB10_A2); draw(to); if (from !== base) this.free(from); from = to; };
+        const next = (draw: (to: Target) => void) => { const to = this.target(width, height, gl.RGB10_A2); draw(to); if (from !== base) this.free(from); from = to; };
         if (near) next((to) => {
             const small = this.smaller(from), p = this.use('depth', DEPTH), focus = get(recipe, 'fx.focus') as number;
             p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map);
@@ -303,7 +305,7 @@ export class Renderer {
     private finish(recipe: Recipe, { bitmaps = () => null, overlay = null, uncropped = false }: { bitmaps?: Bitmaps; overlay?: string | null; uncropped?: boolean }, to: { frame: WebGLFramebuffer | null; width: number; height: number }) {
         if (!this.source) return;
         this.develop(recipe, bitmaps, overlay);
-        const s = this.source, v = (k: string) => num(recipe, k), k = Math.max(s.width, s.height) / 6000, picture = overlay ? this.developed! : this.effects(recipe, bitmaps), blur = !uncropped && v('blur.amount') > 0;
+        const s = this.source, v = (k: string) => num(recipe, k), k = Math.max(s.width, s.height) / 6000, frame = get(recipe, 'geometry.crop') as number[], full = orientedSize(recipe, s.width, s.height), picture = overlay ? this.developed! : this.effects(recipe, bitmaps, Math.max(to.width / full[0], to.height / full[1]) / (uncropped ? 1 : Math.max(frame[2], frame[3]))), blur = !uncropped && v('blur.amount') > 0;
         if (blur) { const key = this.developKey + '|' + (picture === this.developed ? '' : this.madeKey); if (!this.mip || this.mipKey !== key) { this.free(this.mip); this.mip = this.smaller(picture); this.mipKey = key; } }
         const p = this.use('finish', FINISH), at = (name: string) => [...get(recipe, name + '.center') as number[], v(name + '.shape') / 100];
         p.bind(0, 'uImage', picture.texture); p.bind(1, 'uMip', blur ? this.mip!.texture : picture.texture); p.int('uBlurKind', Math.max(0, BLURS.indexOf(get(recipe, 'blur.type') as never)));

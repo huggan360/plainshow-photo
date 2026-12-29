@@ -10,6 +10,8 @@ Originals are never touched. An edit is a small recipe kept beside the photo, un
 ## What it does
 
 - Light, color, presence, tone curve, color mixer, color grading, detail, lens, effects, crop, straighten, perspective, healing and cloning
+- Effects: one-click looks fitted to the photo, a light source with rays, bloom, stars, dream glow, light leaks, and (made in the program) mist, depth blur and light that follow how far away things are
+- Automatic light, for one photo or many
 - Masks: subject, sky, background and object (AI, in the program), brush, linear and radial gradients, color and luminance ranges, which can be added, subtracted and intersected
 - RAW files, developed from the sensor's data, with a RAW mark on them
 - Masks have the same settings as the whole photo, with their own tone curve, color mixer and color grading
@@ -22,7 +24,7 @@ Originals are never touched. An edit is a small recipe kept beside the photo, un
 
 | Key | Action |
 | --- | --- |
-| E, R, Q, W | Edit, crop, healing, masking |
+| E, G, R, Q, W | Edit, effects, crop, healing, masking |
 | Left, Right | Previous and next photo |
 | Ctrl+C, Ctrl+V | Copy and paste edits |
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
@@ -43,7 +45,7 @@ Download the archive for your system from [Releases](https://github.com/huggan36
 - **Arch and CachyOS:** install `qt6-webengine` and `qtkeychain-qt6`, extract the archive and run `sh ops/install-linux.sh` in it.
 - **Other Linux distributions:** build from source.
 
-AI masks download their model the first time (15 to 180 MB each) and check it. The photos stay on the computer. The exact subject model needs about 7 GB of memory while it works; with less than 9 GB free, a lighter and less exact one is used.
+AI masks and depth effects download their model the first time (15 to 180 MB each) and check it. The photos stay on the computer. The exact subject model needs about 7 GB of memory while it works; with less than 9 GB free, a lighter and less exact one is used.
 
 ### Build
 

@@ -20,7 +20,7 @@ export function Menubar({ menus, home }: { menus: Menu[]; /** Where the mark lea
     const [open, setOpen] = useState<number | null>(null), box = useRef<HTMLElement>(null);
     useEffect(() => {
         if (open === null) return;
-        const away = (e: Event) => { if (!box.current?.contains(e.target as Node)) setOpen(null); };
+        const away = (e: Event) => { if (!(e.target instanceof Node && box.current?.contains(e.target))) setOpen(null); };
         addEventListener('pointerdown', away, true); return () => removeEventListener('pointerdown', away, true);
     }, [open]);
     const keys = (e: React.KeyboardEvent) => {

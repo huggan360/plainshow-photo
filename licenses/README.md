@@ -16,4 +16,5 @@ The AI models are not part of this repository or its archives. The program downl
 | BiRefNet lite (subject) | MIT | [gamut-models](https://huggingface.co/GamutPhoto/gamut-models) |
 | skyseg (sky) | MIT | gamut-models |
 | SAM 2.1 tiny (object) | Apache 2.0 | gamut-models |
+| Depth Anything V2 Small (depth) | Apache 2.0 | [onnx-community](https://huggingface.co/onnx-community/depth-anything-v2-small) |
 | IS-Net (subject, light) | Apache 2.0 | [rembg](https://github.com/danielgatis/rembg/releases) |

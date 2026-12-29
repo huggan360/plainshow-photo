@@ -18,8 +18,8 @@ export function autoLight(look: (settings: Settings) => Picture): Settings {
     const none: Settings = { 'light.exposure': 0, 'light.contrast': 0, 'light.highlights': 0, 'light.shadows': 0, 'light.whites': 0, 'light.blacks': 0 };
     const at = levels(look(none)), middle = at(.5), top = at(.98);
     // A night or a stage stays dark: the darker the photo, the smaller the share of the way it goes.
-    const target = .44, way = middle < .12 ? .2 + middle * 3 : .6;
-    let exposure = clamp(Math.log2(linear(target) / Math.max(linear(middle), 1e-3)) * way, -1.4, middle < .12 ? 1 : 1.8);
+    const target = .44, way = clamp(.15 + middle * 1.6, .15, .6);
+    let exposure = clamp(Math.log2(linear(target) / Math.max(linear(middle), 1e-3)) * way, -1.4, clamp(.6 + middle * 3, .6, 1.8));
     if (exposure > 0 && top > .9) exposure *= clamp((1.06 - top) / .16, .25, 1); // little room above
     const out: Settings = { ...none, 'light.exposure': Math.round(exposure * 20) / 20 };
     let now = levels(look(out));

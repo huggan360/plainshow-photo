@@ -21,6 +21,7 @@ void main(){ vec3 c=dec(texture(uImage,uv).rgb); float d=depth(uv);
    c=mix(c,s/n,smoothstep(.004,.09,wide)); } }
  if(uSun.z>0.){ // the shape of the scene, read from its depth, lit from the light's place
   vec2 h=vec2(.006/uAspect,.006); vec2 g=vec2(0); for(int i=1;i<=3;i++){ float k=float(i); g+=vec2(depth(uv+vec2(h.x*k,0))-depth(uv-vec2(h.x*k,0)),depth(uv+vec2(0,h.y*k))-depth(uv-vec2(0,h.y*k)))/k; }
+  g*=1.-smoothstep(.06,.2,length(g)); // a jump in depth is an outline, not a surface
   vec3 N=normalize(vec3(-g*2.2,.16)),to=vec3((uSun.xy-uv)*vec2(uAspect,1),.35); float far=length(to.xy),lit=max(dot(N,normalize(to)),0.)/(1.+far*far*1.6);
   c*=1.+uSun.z*(lit*2.4*warmth(uSunWarm)-.45*smoothstep(.1,1.1,far)); }
  if(uMist.x>0.){ float far=1.-d,drift=noise(uv*vec2(uAspect*2.5,7.)+3.)*.6+noise(uv*vec2(uAspect*6.,17.))*.4,t=1.-exp(-pow(max(0.,(far-uMist.y)/max(1.-uMist.y,.05)),1.3)*uMist.x*(3.+1.6*(drift-.5)));
