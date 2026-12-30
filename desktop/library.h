@@ -145,7 +145,7 @@ public:
   }
   bool saveMask(const QString &id, const QString &part, const QByteArray &png) const {
     auto name = maskFile(id, part);
-    return !name.isEmpty() && png.startsWith("\x89PNG") && QDir().mkpath(QFileInfo(name).path()) && write(name, png);
+    return !name.isEmpty() && (png.startsWith("\x89PNG") || png.startsWith("\xff\xd8\xff")) && QDir().mkpath(QFileInfo(name).path()) && write(name, png);
   }
   bool saveEdit(const QString &id, const QByteArray &json) const {
     auto name = editFile(id);

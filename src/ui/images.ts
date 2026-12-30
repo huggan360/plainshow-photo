@@ -2,10 +2,10 @@ import LibRaw from 'libraw-wasm';
 import { decodeRaw, isRaw, rawPreview } from '../core/raw.ts';
 import type { Decoder, RawInfo } from '../core/raw.ts';
 import { empty, isEdited } from '../core/recipe.ts';
-import type { Recipe } from '../core/recipe.ts';
+import type { AiKind, Recipe } from '../core/recipe.ts';
 import { Renderer } from '../core/render.ts';
 import type { Bitmaps, Source } from '../core/render.ts';
-import type { Host, Photo } from './host.ts';
+import type { Bitmap, Host, Photo } from './host.ts';
 
 const decoder = () => new LibRaw() as unknown as Decoder;
 /** Editing works on a picture this large; exports always use the whole original. */
@@ -83,18 +83,38 @@ export function paint(strokes: Stroke[], aspect: number) {
 }
 
 /** A mask as a small grey picture for storage, and back. */
-export async function packMask(mask: { data: Uint8Array; width: number; height: number }): Promise<Blob> {
+/** Asks a model on this computer about the photo in `r`. */
+export async function search(host: Host, r: Renderer, kind: AiKind, point: [number, number] | null, step: (part: number, text: string) => void, signal: AbortSignal, way = 0): Promise<Omit<Bitmap, 'version'>> {
+    if (kind === 'surface') { // the ground reflects as much as it is wet
+        const wet = await host.wet!(await createImageBitmap(r.pixels(empty(), { max: 768 })), signal).catch(() => 0), found = await host.segment!(kind, await createImageBitmap(r.pixels(empty(), { max: 1536 })), null, step, signal);
+        return { ...found, data: found.data.map((v) => (v > 127 && v < 247 ? 128 + Math.round((v - 128) * (.4 + .6 * wet)) : v)) };
+    }
+    if (kind !== 'clean') return host.segment!(kind, await createImageBitmap(r.pixels(empty(), { max: 1536 })), point, step, signal, way);
+    const { gain, ...picture } = r.forModel(); return { data: await host.denoise!(picture, step, signal), width: picture.width, height: picture.height, gain };
+}
+/** A clean photo is kept as JPEG, whose readers ignore what stands after the picture: there is its gain. */
+const MARK = [80, 83, 71];
+export async function packMask(mask: Omit<Bitmap, 'version'>): Promise<Blob> {
+    if (mask.gain) {
+        const canvas = new OffscreenCanvas(mask.width, mask.height); canvas.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(mask.data.buffer as ArrayBuffer, mask.data.byteOffset, mask.data.length), mask.width, mask.height), 0, 0);
+        return new Blob([await canvas.convertToBlob({ type: 'image/jpeg', quality: .95 }), new Uint8Array([...MARK, mask.gain])], { type: 'image/jpeg' });
+    }
     const image = new ImageData(mask.width, mask.height);
     for (let i = 0; i < mask.data.length; i++) { image.data[i * 4] = image.data[i * 4 + 1] = image.data[i * 4 + 2] = mask.data[i]; image.data[i * 4 + 3] = 255; }
+    // A finer map has its second byte in green. Blue is turned around, which tells it from a grey one.
+    if (mask.fine) for (let i = 0; i < mask.data.length; i++) { image.data[i * 4 + 1] = mask.fine[i]; image.data[i * 4 + 2] = 255 - mask.data[i]; }
     const canvas = new OffscreenCanvas(mask.width, mask.height); canvas.getContext('2d')!.putImageData(image, 0, 0);
     return canvas.convertToBlob({ type: 'image/png' });
 }
-export async function unpackMask(file: Blob) {
+export async function unpackMask(file: Blob): Promise<Omit<Bitmap, 'version'>> {
+    const end = new Uint8Array(await file.slice(-4).arrayBuffer()), gain = MARK.every((v, i) => end[i] === v) ? end[3] : 0;
     const image = await createImageBitmap(file, { colorSpaceConversion: 'none' }), { width, height } = image, context = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true })!;
     context.drawImage(image, 0, 0); image.close();
-    const rgba = context.getImageData(0, 0, width, height).data, data = new Uint8Array(width * height);
+    const rgba = context.getImageData(0, 0, width, height).data; if (gain) return { data: new Uint8Array(rgba.buffer), width, height, gain };
+    const data = new Uint8Array(width * height);
     for (let i = 0; i < data.length; i++) data[i] = rgba[i * 4];
-    return { data, width, height };
+    if (rgba[2] !== 255 - rgba[0]) return { data, width, height };
+    const fine = new Uint8Array(data.length); for (let i = 0; i < fine.length; i++) fine[i] = rgba[i * 4 + 1]; return { data, width, height, fine };
 }
 
 /** The finished look of a photo, for galleries. */

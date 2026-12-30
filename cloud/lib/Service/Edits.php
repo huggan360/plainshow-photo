@@ -33,6 +33,7 @@ class Edits {
     public const MAX_RECIPE = 4 * 1024 * 1024;
     public const FOLDER = 'photo_edits';
     private const TABLE = 'plainshow_photo_edits';
+    public const MASK_LIMIT = 12 * 1024 * 1024;
 
     public function __construct(
         private IDBConnection $db,
@@ -116,14 +117,19 @@ class Edits {
     /** Removes masks and depth maps no edit uses any more. New ones stay: they arrive before the edit that names them. */
     private function sweep(Folder|ISimpleFolder|null $folder, object $recipe): void {
         try {
-            $used = empty($recipe->settings->{'fx.depth'}) ? [] : ['depth.png' => true];
+            $used = [];
+            foreach (['fx.depth' => 'depth.png', 'fx.surface' => 'surface.png', 'detail.aiFor' => 'clean.jpg'] as $key => $name) {
+                if (!empty($recipe->settings->{$key})) {
+                    $used[$name] = true;
+                }
+            }
             foreach ((array)$recipe->masks as $mask) {
                 foreach ($mask->parts ?? [] as $part) {
                     $used[($part->id ?? '') . '.png'] = true;
                 }
             }
             foreach ($folder?->getDirectoryListing() ?? [] as $file) {
-                if (str_ends_with($file->getName(), '.png') && !isset($used[$file->getName()]) && $file->getMTime() < time() - 86400) {
+                if ((str_ends_with($file->getName(), '.png') || $file->getName() === 'clean.jpg') && !isset($used[$file->getName()]) && $file->getMTime() < time() - 86400) {
                     $file->delete();
                 }
             }
@@ -215,14 +221,19 @@ class Edits {
     }
 
     public function saveMask(int $fileId, string $part, string $png): void {
-        if (!preg_match('/^[0-9a-z-]{1,40}$/D', $part) || !str_starts_with($png, "\x89PNG") || strlen($png) > 4 * 1024 * 1024) {
+        if (!preg_match('/^[0-9a-z-]{1,40}$/D', $part) || !str_starts_with($png, $part === 'clean' ? "\xff\xd8\xff" : "\x89PNG") || strlen($png) > self::MASK_LIMIT) {
             throw new RuntimeException('The mask could not be read.');
         }
-        $this->put($fileId, "$part.png", $png);
+        $this->put($fileId, self::maskFile($part), $png);
     }
 
     public function mask(int $fileId, string $part): ?string {
-        return preg_match('/^[0-9a-z-]{1,40}$/D', $part) ? $this->read($fileId, "$part.png") : null;
+        return preg_match('/^[0-9a-z-]{1,40}$/D', $part) ? $this->read($fileId, self::maskFile($part)) : null;
+    }
+
+    /** The photo without its noise is kept beside the masks, as a JPEG. */
+    private static function maskFile(string $part): string {
+        return $part === 'clean' ? 'clean.jpg' : "$part.png";
     }
 
     /** Drops the edits of a file that no longer exists. */

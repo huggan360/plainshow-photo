@@ -10,7 +10,10 @@ Originals are never touched. An edit is a small recipe kept beside the photo, un
 ## What it does
 
 - Light, color, presence, tone curve, color mixer, color grading, detail, lens, effects, crop, straighten, perspective, healing and cloning
-- Effects: up to six light sources in any color with glow and rays, in front of everything or behind something you click in the photo, bloom, stars, dream glow, light leaks, and (made in the program) mist, depth blur and light that follow how far away things are
+- **Suggest an edit**: a whole edit made for the photo, from what it is of, how it measures and how much noise it has, with a new style each time you ask again
+- AI denoise for photos at high ISO (in the program), and noise reduction by hand
+- Light sources, up to six in any color, that stand in the photo's own depth: things in front cover them, their rays and shadows go around what is there, and wet roads, water, glass and metal reflect them. A 3D view shows the depth as a mesh with the rays, and can be turned to move a light closer or further away
+- Effects: bloom, stars, dream glow, light leaks, and (made in the program) mist, depth blur and light that follow how far away things are
 - Automatic light, for one photo or many: the program recognises what the photo is of (a portrait, a night street, snow, fog and so on) and sets light and color the way that scene asks for. In the browser it goes by the photo's light and colors
 - Masks: subject, sky, background and object (AI, in the program), brush, linear and radial gradients, color and luminance ranges, which can be added, subtracted and intersected. Settings come before the mask is made, and gradients and healing spots can be moved and reshaped afterwards
 - RAW files, developed from the sensor's data, with a RAW mark on them
@@ -46,7 +49,7 @@ Download the archive for your system from [Releases](https://github.com/huggan36
 - **Arch and CachyOS:** install `qt6-webengine` and `qtkeychain-qt6`, extract the archive and run `sh ops/install-linux.sh` in it.
 - **Other Linux distributions:** build from source.
 
-AI masks, depth effects and scene recognition download their model the first time (15 to 180 MB each) and check it. The photos stay on the computer. The exact subject model needs about 7 GB of memory while it works; with less than 9 GB free, a lighter and less exact one is used.
+AI masks, depth effects, denoise and scene recognition download their model the first time (15 to 180 MB each) and check it. The photos stay on the computer. The exact subject model needs about 7 GB of memory while it works; with less than 9 GB free, a lighter and less exact one is used.
 
 ### Build
 

@@ -1,10 +1,11 @@
 import type { Preset } from './presets.ts';
 import type { AiKind, Recipe } from '../core/recipe.ts';
 import type { Kinds } from '../core/scene.ts';
+import type { Shape } from '../core/render.ts';
 
 export type Photo = { id: string; name: string; mime: string; /** Changes when the original changes. */ version: string };
 export type SaveState = 'saved' | 'queued';
-export type Bitmap = { data: Uint8Array; width: number; height: number; version: string };
+export type Bitmap = Shape;
 export type SaveAs = { name: string; type: 'image/jpeg' | 'image/png' | 'image/webp'; where: 'copy' | 'replace' | 'cloud' };
 
 export type Place = 'local' | 'cloud';
@@ -60,5 +61,8 @@ export interface Host {
     /** Finds a subject, sky and so on in the picture, or how far away everything is. Missing where no models can run. */
     segment?(kind: AiKind, image: ImageBitmap, point: [number, number] | null, progress: (part: number, text: string) => void, signal: AbortSignal, /** Counts up when another answer is wanted. */ way?: number): Promise<Omit<Bitmap, 'version'>>;
     /** Recognises what the photo is of, for the automatic light. Missing where no models can run. */
+    denoise?(picture: { data: Uint8Array; width: number; height: number }, progress: (part: number, text: string) => void, signal: AbortSignal): Promise<Uint8Array>;
+    /** How wet the ground looks, 0 to 1. */
+    wet?(image: ImageBitmap, signal: AbortSignal): Promise<number>;
     scene?(image: ImageBitmap, progress: (part: number, text: string) => void, signal: AbortSignal): Promise<Kinds>;
 }

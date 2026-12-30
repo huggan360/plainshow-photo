@@ -2,7 +2,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import ts from 'typescript';
 const skip = new Set(['PlainShow Photo', 'RGB', 'RAW', 'Escape', 'Enter', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Nothing here.', 'Exif', 'Delete', 'Alt', 'Left, Right', 'Cloud']);
-const isText = (s: string) => s === 'just now' || s === 'inverted' || /^1 [a-z]+ ago$/.test(s) || !s.startsWith('Ctrl ') && /^[A-Z][a-z]|^A |^\{n\} |^AI /.test(s) && !/^[A-Z][a-z]+-[A-Z]|^[A-Z][a-z]+[A-Z]\w+$/.test(s) && !skip.has(s);
+const isText = (s: string) => s.length < 400 && (s === 'just now' || s === 'inverted' || /^1 [a-z]+ ago$/.test(s) || !s.startsWith('Ctrl ') && /^[A-Z][a-z]|^A |^\{n\} |^AI /.test(s) && !/^[A-Z][a-z]+-[A-Z]|^[A-Z][a-z]+[A-Z]\w+$/.test(s) && !skip.has(s));
 export function words(root: string): string[] {
     const found = new Set<string>();
     for (const folder of ['core', 'ui', 'app', 'cloud']) for (const name of readdirSync(`${root}/src/${folder}`).filter((f) => /\.tsx?$/.test(f))) {

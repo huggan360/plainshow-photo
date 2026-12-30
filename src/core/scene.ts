@@ -1,5 +1,5 @@
 /** What kind of photo this is, and what a photographer would do with it. */
-import { DESCRIBED, SCENES } from './scenes.data.ts';
+import { DESCRIBED, SCENES, WETNESS } from './scenes.data.ts';
 
 export type Scene = (typeof SCENES)[number];
 /** How much a photo is of each kind; together 1. A portrait against the light is some of both. */
@@ -58,6 +58,12 @@ export function recognise(seen: Uint8Array): Kinds {
     const v = Float32Array.from(seen, (b) => b - 127.5), long = Math.hypot(...v) || 1, score = rows.map((row) => { let s = 0; for (let i = 0; i < 512; i++) s += row[i] * v[i]; return Math.exp(s / long * 80); }), all = score.reduce((a, b) => a + b);
     const some = score.map((s) => (s / all > .06 ? s : 0)), sum = some.reduce((a, b) => a + b);
     return Object.fromEntries(SCENES.map((name, i) => [name, some[i] / sum] as const).filter(([, p]) => p > 0));
+}
+
+/** How wet the ground looks, 0 to 1, from the same answer of the model. */
+export function wetness(seen: Uint8Array): number {
+    const all = new Int8Array(Uint8Array.from(atob(WETNESS), (c) => c.charCodeAt(0)).buffer), v = Float32Array.from(seen, (b) => b - 127.5), long = Math.hypot(...v) || 1;
+    const [wet, dry] = [0, 512].map((at) => { const row = all.subarray(at, at + 512), size = Math.hypot(...row); let s = 0; for (let i = 0; i < 512; i++) s += row[i] * v[i]; return s / size / long; }), p = 1 / (1 + Math.exp((dry - wet) * 100)), t = Math.min(1, Math.max(0, (p - .45) / .45)); return t * t * (3 - 2 * t);
 }
 
 /** The kind of photo told from its light and colors alone, for where the model cannot run. */

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.0
+
+- **Suggest an edit**, above Light: AI looks at what the photo is of, its light and its noise, and makes a whole edit that suits it, with a look, areas such as the sky or the subject where they need it, and noise taken away or kept as grain. It says what it did and why. **Another suggestion** gives another style, small previews show the first ones, and a slider sets the strength. It works for many photos at once.
+- **Denoise** has its own section. **Denoise with AI** cleans photos taken at high ISO and keeps the detail, with a strength of its own (in the program; the result shows in the browser too). The sliders for doing it by hand are there as well, also for masks.
+- Light sources know the depth of the whole photo. A new light goes behind the subject by itself, with nothing to click, and its rays go around what stands in front. **Depth of the light** is always there to move it.
+- **Reflections**: a light shines on what is around it the way each surface would. Wet roads, water, glass and metal mirror it, stone only a little. Rays are traced through the photo's depth, so round things are lit evenly, shadows are soft when the light is large, and lit walls give some of their color to what is beside them. **Wet ground** makes a road drier or wetter.
+- **See it in 3D**: the photo's depth as a mesh with the light's rays, where they land and what they are thrown on to. Turn it to see it from the side or from above, and drag the light closer or further away.
+- When you choose an object, what is under the pointer turns red before you click. The pointer shows what a click will do.
+- Depth is measured in much finer steps. Use **Find AI masks and depth again** to measure photos from before.
+
 ## v0.5.0
 
 - AI masks can be found again. **Find it again** on a mask looks in another way each time, with another model, and the presets you use afterwards take the new mask. Undo brings back the one before. **Click to add**, **Click to remove**, **Paint more** and **Paint away** correct what is left. **Photo, Find AI masks and depth again** starts over for all chosen photos.

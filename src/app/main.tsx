@@ -1,4 +1,4 @@
-import { recognise } from '../core/scene.ts';
+import { recognise, wetness } from '../core/scene.ts';
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { joinPresets } from '../core/auto.ts';
@@ -61,10 +61,21 @@ async function model(kind: string, image: ImageBitmap, point: [number, number] |
         return data;
     } finally { listeners.delete(job); signal.removeEventListener('abort', stop); }
 }
-const segment: Host['segment'] = async (kind, image, point, progress, signal, way) => ({ data: await model(kind, image, point, progress, signal, 1024 * 1024, way), width: 1024, height: 1024 });
+const segment: Host['segment'] = async (kind, image, point, progress, signal, way) => {
+    const size = 1024 * 1024, all = await model(kind, image, point, progress, signal, kind === 'depth' ? size * 2 : size, way);
+    return { data: all.subarray(0, size), width: 1024, height: 1024, ...(kind === 'depth' ? { fine: all.subarray(size) } : {}) };
+};
+const denoise: Host['denoise'] = async ({ data, width, height }, progress, signal) => {
+    const job = crypto.randomUUID(), stop = () => void call('stop/' + job, 'x').catch(() => undefined); listeners.set(job, progress); signal.addEventListener('abort', stop);
+    try {
+        const made = new Uint8Array(await (await call(`denoise/${job}/${width}/${height}`, new Blob([data as BlobPart]))).arrayBuffer());
+        if (made.length !== data.length) throw new Error(t((JSON.parse(new TextDecoder().decode(made)) as { message: string }).message)); return made;
+    } finally { listeners.delete(job); signal.removeEventListener('abort', stop); }
+};
 const scene: Host['scene'] = async (image, progress, signal) => recognise(await model('scene', image, null, progress, signal, 512));
+const wet: Host['wet'] = async (image, signal) => wetness(await model('scene', image, null, () => undefined, signal, 512));
 const local: Host = {
-    title: 'PlainShow Photo', places: ['copy', 'replace'], segment, scene,
+    title: 'PlainShow Photo', places: ['copy', 'replace'], segment, denoise, scene, wet,
     photos: async () => (await call('photos')).json(),
     bytes: async (photo) => new Uint8Array(await (await call('file/' + id(photo))).arrayBuffer()),
     loadEdit: async (photo) => (await call('edit/' + id(photo))).json() as Promise<Recipe | null>,
@@ -146,7 +157,7 @@ function App({ first, setup }: { first: Account; setup: Setup }) {
         account: { name: account.signedIn ? `${account.user}, ${account.server.replace(/^https?:\/\//, '')}` : t('Not signed in'), signedIn: account.signedIn, change: async () => { if (account.signedIn) { await answer('sign-out', 'x'); setView({ at: 'local' }); } else browse(); } },
     }), [files, looks, account, browse, shelf, who]);
     const here = useMemo<Host>(() => ({ ...local, places: who ? ['copy', 'replace', 'cloud'] : ['copy', 'replace'], cloud: browse, ...program, save: (photo, file, as) => (as.where === 'cloud' && server ? server.cloud.upload(as.name, file) : local.save(photo, file, as)) }), [who, server, program]);
-    const there = useMemo<Host | null>(() => (view.at === 'cloud' && server?.key === key ? cloudHost(server.cloud, view.ids, (name, file) => answer('download/' + encodeURIComponent(name), file), { segment, scene, close: browse, cloud: browse, open: local.open, ...program }) : null), [view, server, key, program]);
+    const there = useMemo<Host | null>(() => (view.at === 'cloud' && server?.key === key ? cloudHost(server.cloud, view.ids, (name, file) => answer('download/' + encodeURIComponent(name), file), { segment, denoise, scene, wet, close: browse, cloud: browse, open: local.open, ...program }) : null), [view, server, key, program]);
     if (view.at === 'local') return <Editor key="local" host={here} start={start} opened={opened} viewer={look} />;
     // A link can point at another Cloud than the one signed in to; its ids mean nothing here.
     const elsewhere = view.at === 'cloud' && asked !== '' && account.signedIn && asked !== account.server;

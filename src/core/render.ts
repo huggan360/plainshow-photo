@@ -1,8 +1,8 @@
-import { COLORS, DEPTH_MAP, get, lamps, lampSize, MAX_LAMPS, strength } from './recipe.ts';
+import { CLEAN, COLORS, covered, DEPTH_MAP, get, lamps, lampSize, MAX_LAMPS, strength, SURFACE } from './recipe.ts';
 import type { Lamp, Mask, MaskPart, Recipe, Settings } from './recipe.ts';
-import { BLUR, DEVELOP, FINISH, INPUT, MASK, VERTEX } from './shaders.ts';
-import { BRIGHT, DEPTH, GLOW, REFINE } from './fx.ts';
-import { autoFocus } from './auto.ts';
+import { BLUR, CLEANED, DEVELOP, DRIFT, FINISH, INPUT, MASK, VERTEX, VIEW } from './shaders.ts';
+import { BOUNCE, BRIGHT, DEPTH, GLOW, REFINE, REFLECT, SPREAD } from './fx.ts';
+import { autoFocus, ground, stand } from './auto.ts';
 
 /** Local adjustments, in the order the shader reads them, with their slider range. */
 export const LOCAL = [['exposure', 1], ['contrast', 100], ['highlights', 100], ['shadows', 100], ['whites', 100], ['blacks', 100], ['temp', 100], ['tint', 100], ['texture', 100], ['clarity', 100], ['dehaze', 100], ['saturation', 100]] as const;
@@ -23,7 +23,9 @@ export const MAX_MASKS = 8, MAX_SPOTS = 32;
 
 export type Source = { width: number; height: number } & ({ image: TexImageSource } | { linear: Uint16Array; /** Brightest usable value over white, for RAW. */ headroom?: number; /** Tone curve this photo starts from. */ base?: number[][] });
 export type Spot = { x: number; y: number; sx: number; sy: number; r: number; feather: number; clone?: boolean };
-export type Bitmaps = (part: MaskPart) => { data: Uint8Array; width: number; height: number; version: string } | null;
+/** One byte a pixel; with a `gain`, a picture of four, made that much brighter. */
+export type Shape = { data: Uint8Array; width: number; height: number; version: string; gain?: number; /** The byte after `data` of each value, for a depth map with slopes as smooth as what it shows. */ fine?: Uint8Array };
+export type Bitmaps = (part: MaskPart) => Shape | null;
 /** A light's color in linear light, about as bright whatever the color. */
 function tone({ hue, sat }: Lamp): number[] {
     const rgb = [5, 3, 1].map((k) => { const x = (k + hue / 60) % 6, v = 1 - sat / 100 * Math.max(0, Math.min(x, 4 - x, 1)); return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; });
@@ -106,6 +108,7 @@ export class Renderer {
     private source?: Target; private wide?: Target; private fine?: Target; private developed?: Target; private made?: Target; private madeKey = ''; private mip?: Target; private mipKey = '';
     private maskArray?: { texture: WebGLTexture; width: number; height: number }; private maskKeys: string[] = [];
     private curve?: WebGLTexture; private local?: WebGLTexture; private curveKey = ''; private developKey = ''; private headroom = 1; private base: number[][] | null = null;
+    private clean?: { version: string; texture: WebGLTexture; drift: Target; made: Target; ai: number; gain: number; width: number; height: number };
     private shapes = new Map<string, { texture: WebGLTexture; version: string }>();
 
     readonly canvas: HTMLCanvasElement | OffscreenCanvas;
@@ -172,7 +175,7 @@ export class Renderer {
         [this.source, this.wide, this.fine, this.developed, this.made, this.mip].forEach((t) => this.free(t)); this.made = this.mip = undefined; this.madeKey = this.mipKey = '';
         if (this.maskArray) gl.deleteTexture(this.maskArray.texture);
         this.shapes.forEach((s) => gl.deleteTexture(s.texture)); this.shapes.clear();
-        this.maskArray = undefined; this.maskKeys = []; this.developKey = ''; this.developed = undefined;
+        this.dropClean(); this.maskArray = undefined; this.maskKeys = []; this.developKey = ''; this.developed = undefined;
         const upload = this.texture(gl.TEXTURE_2D, gl.NEAREST);
         let scale = 1; this.headroom = 1; this.base = 'linear' in source ? source.base ?? null : null;
         if ('linear' in source) {
@@ -195,6 +198,34 @@ export class Renderer {
         for (const [to, x, y] of [[a, step / s.width, 0], [b, 0, step / s.height]] as const) { const blur = this.use('blur', BLUR); blur.bind(0, 'uImage', from.texture); blur.set({ uStep: [x, y] }); blur.draw(to); from = to; }
         this.free(a);
         return b;
+    }
+
+    private dropClean() { if (this.clean) { this.gl.deleteTexture(this.clean.texture); this.free(this.clean.drift); this.free(this.clean.made); this.clean = undefined; } }
+    /** How much brighter the denoising model should see this photo: it was not made for the dark. */
+    private gain(): number {
+        const to = this.target(96, 96, this.gl.RGBA8), p = this.use('view', VIEW), px = new Uint8Array(96 * 96 * 4), l = new Uint8Array(96 * 96);
+        p.bind(0, 'uImage', this.source!.texture); p.set({ uGain: 1 }); p.draw(to); this.gl.readPixels(0, 0, 96, 96, this.gl.RGBA, this.gl.UNSIGNED_BYTE, px); this.free(to);
+        for (let i = 0; i < l.length; i++) l[i] = Math.round(px[i * 4] * .2126 + px[i * 4 + 1] * .7152 + px[i * 4 + 2] * .0722); l.sort();
+        const v = Math.max(1, l[Math.floor(l.length * .7)]) / 255, linear = v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; return 2 ** Math.round(Math.log2(Math.min(8, Math.max(1, .2 / linear))));
+    }
+    /** The photo for the denoising model, in the size it has here. */
+    forModel(): { data: Uint8Array; width: number; height: number; gain: number } {
+        const gl = this.gl, { width, height } = this.source!, gain = this.gain(), to = this.target(width, height, gl.RGBA8), p = this.use('view', VIEW), data = new Uint8Array(width * height * 4);
+        p.bind(0, 'uImage', this.source!.texture); p.set({ uGain: gain }); p.draw(to); gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, data); this.free(to); return { data, width, height, gain };
+    }
+    /** The photo with `ai` (0 to 1) of its noise gone, or as it is while the model has not made that yet. */
+    private cleaned(found: Shape | null, ai: number): Target {
+        const gl = this.gl, s = this.source!; if (!found?.gain || ai <= 0 || found.width > s.width * 2) return s;
+        const setUp = (p: ReturnType<Renderer['use']>, c: { texture: WebGLTexture }) => { p.bind(0, 'uImage', s.texture); p.bind(1, 'uClean', c.texture); p.set({ uGain: found.gain!, uPixel: [1 / found.width, 1 / found.height], uFiner: s.width > found.width * 1.2 }); };
+        if (this.clean?.version !== found.version || this.clean.width !== found.width || this.clean.gain !== found.gain) {
+            this.dropClean(); const texture = this.texture(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, found.width, found.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, found.data);
+            const w = Math.max(1, Math.round(s.width / 12)), h = Math.max(1, Math.round(s.height / 12)), a = this.target(w, h), b = this.target(w, h), step = Math.max(s.width, s.height) / 70 / 5, p = this.use('drift', DRIFT);
+            setUp(p, { texture }); p.set({ uStep: [1 / w, 1 / h] }); p.draw(a);
+            for (const [from, to, x, y] of [[a, b, step / s.width, 0], [b, a, 0, step / s.height]] as const) { const blur = this.use('blur', BLUR); blur.bind(0, 'uImage', from.texture); blur.set({ uStep: [x, y] }); blur.draw(to); }
+            this.free(b); this.clean = { version: found.version, texture, drift: a, made: this.target(s.width, s.height), ai: -1, gain: found.gain, width: found.width, height: found.height };
+        }
+        const c = this.clean; if (c.ai !== ai) { const p = this.use('cleaned', CLEANED); setUp(p, c); p.bind(2, 'uDrift', c.drift.texture); p.set({ uAmount: [ai, Math.min(1, ai * 1.5)] }); p.draw(c.made); c.ai = ai; }
+        return c.made;
     }
 
     private drawMasks(masks: Mask[], bitmaps: Bitmaps) {
@@ -230,23 +261,33 @@ export class Renderer {
         });
         (pair as Target[] | null)?.forEach((t) => this.free(t));
     }
-    private shape(id: string, bitmap: { data: Uint8Array; width: number; height: number; version: string }) {
+    private shape(id: string, bitmap: Shape) {
         const gl = this.gl, old = this.shapes.get(id);
         if (old?.version === bitmap.version) return old.texture;
         if (old) gl.deleteTexture(old.texture);
         const texture = this.texture();
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, bitmap.width, bitmap.height, 0, gl.RED, gl.UNSIGNED_BYTE, bitmap.data);
+        const { fine } = bitmap; if (fine) gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, bitmap.width, bitmap.height, 0, gl.RED, gl.FLOAT, Float32Array.from(bitmap.data, (v, i) => (v * 256 + fine[i]) / 65535)); else gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, bitmap.width, bitmap.height, 0, gl.RED, gl.UNSIGNED_BYTE, bitmap.data);
         this.shapes.set(id, { texture, version: bitmap.version });
         return texture;
     }
 
     /** The depth map with its outlines on the photo's own; made once for a photo. */
-    private depthOf(bitmap: { data: Uint8Array; width: number; height: number; version: string }) {
+    private depthOf(bitmap: Shape) {
         const id = DEPTH_MAP + ' fine', old = this.shapes.get(id), rough = this.shape(DEPTH_MAP, bitmap), s = this.source!, gl = this.gl; if (old?.version === bitmap.version) return old.texture;
         if (old) gl.deleteTexture(old.texture);
-        const k = Math.min(1, 2048 / Math.max(s.width, s.height)), to = this.target(Math.max(1, Math.round(s.width * k)), Math.max(1, Math.round(s.height * k)), gl.R8), p = this.use('refine', REFINE);
+        const k = Math.min(1, 2048 / Math.max(s.width, s.height)), to = this.target(Math.max(1, Math.round(s.width * k)), Math.max(1, Math.round(s.height * k)), bitmap.fine ? gl.R16F : gl.R8), p = this.use('refine', REFINE);
         p.bind(0, 'uImage', s.texture); p.bind(1, 'uDepth', rough); p.set({ uAspect: s.width / s.height }); p.draw(to); gl.deleteFramebuffer(to.frame);
         this.shapes.set(id, { texture: to.texture, version: bitmap.version }); return to.texture;
+    }
+
+    /** How surfaces reflect, as two channels: how much, and whether they lie flat. */
+    private surfaceOf(bitmap: Shape) {
+        const gl = this.gl, old = this.shapes.get(SURFACE); if (old?.version === bitmap.version) return old.texture; if (old) gl.deleteTexture(old.texture);
+        // The model sees the photo small: soft borders hide where it is a little off.
+        const S = 512, texture = this.texture(); let data = new Float32Array(S * S * 2), other = new Float32Array(S * S * 2); const R = 4;
+        for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) { const v = bitmap.data[Math.floor((y + .5) / S * bitmap.height) * bitmap.width + Math.floor((x + .5) / S * bitmap.width)], i = (y * S + x) * 2; data[i] = (v & 127) * 2; data[i + 1] = v > 127 ? 255 : 0; }
+        for (const stride of [2, S * 2]) { for (let line = 0; line < S; line++) for (let c = 0; c < 2; c++) { const from = line * (stride === 2 ? S * 2 : 2) + c; let sum = 0; for (let i = -R; i < S; i++) { sum += (i + R < S ? data[from + (i + R) * stride] : 0) - (i - R - 1 >= 0 ? data[from + (i - R - 1) * stride] : 0); if (i >= 0) other[from + i * stride] = sum / (Math.min(S - 1, i + R) - Math.max(0, i - R) + 1); } } [data, other] = [other, data]; }
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, S, S, 0, gl.RG, gl.UNSIGNED_BYTE, Uint8Array.from(data)); this.shapes.set(SURFACE, { texture, version: bitmap.version }); return texture;
     }
 
     private develop(recipe: Recipe, bitmaps: Bitmaps, overlay: string | null) {
@@ -254,7 +295,8 @@ export class Renderer {
         const masks = Object.values(recipe.masks).filter((m) => m.visible || m.id === overlay).sort((a, b) => a.order - b.order).slice(0, MAX_MASKS);
         this.drawMasks(masks, bitmaps);
         const settings: Settings = Object.fromEntries(Object.entries(recipe.settings).filter(([key]) => !/^(geometry|effects|blur|fx|lens\.(dist|vig)|detail\.(sharpen|radius|masking))/.test(key)));
-        const key = JSON.stringify([settings, masks.map((m) => [m.id, m.visible, m.amount, m.settings]), overlay]);
+        const ai = num(recipe, 'detail.ai') / 100, made = get(recipe, 'detail.aiFor') as string, found = ai > 0 && made ? bitmaps({ id: CLEAN, kind: 'subject', mode: 'add', shape: {}, computedFor: made }) : null, clean = found?.version === made ? found : null;
+        const key = JSON.stringify([settings, !!clean, masks.map((m) => [m.id, m.visible, m.amount, m.settings]), overlay]);
         if (key === this.developKey && this.developed) return;
         const curves = CHANNELS.map((c) => get(recipe, `curve.${c}`) as number[][]), line = [[0, 0], [1, 1]], own = masks.map((m) => (Object.keys(m.settings).some((k) => k.startsWith('curve.')) ? CHANNELS.map((c) => (m.settings[`curve.${c}`] as number[][] | undefined) ?? line) : null)), curveKey = JSON.stringify([curves, this.base, own]);
         if (!this.curve || this.curveKey !== curveKey) {
@@ -265,9 +307,9 @@ export class Renderer {
             gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, this.curve);
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 1024, 2 + MAX_MASKS, 0, gl.RGBA, gl.FLOAT, data); this.curveKey = curveKey;
         }
-        this.developed ??= this.target(s.width, s.height);
+        this.developed ??= this.target(s.width, s.height); const photo = this.cleaned(clean, ai);
         const p = this.use('develop', DEVELOP), v = (k: string) => num(recipe, k);
-        p.bind(0, 'uImage', s.texture); p.bind(1, 'uWide', this.wide!.texture); p.bind(2, 'uFine', this.fine!.texture); p.bind(3, 'uCurve', this.curve); p.bind(4, 'uMasks', this.maskArray!.texture, gl.TEXTURE_2D_ARRAY);
+        p.bind(0, 'uImage', photo.texture); p.bind(1, 'uWide', this.wide!.texture); p.bind(2, 'uFine', this.fine!.texture); p.bind(3, 'uCurve', this.curve); p.bind(4, 'uMasks', this.maskArray!.texture, gl.TEXTURE_2D_ARRAY);
         const globals = ['light.exposure', 'light.contrast', 'light.highlights', 'light.shadows', 'light.whites', 'light.blacks', 'wb.temp', 'wb.tint', 'presence.texture', 'presence.clarity', 'presence.dehaze', 'presence.saturation'];
         p.list('uSet', 4, globals.map((k, i) => v(k) / LOCAL[i][1]));
         this.local ??= this.texture(gl.TEXTURE_2D, gl.NEAREST); const rows = new Float32Array(OWN * 4 * MAX_MASKS); masks.forEach((m, i) => rows.set(ownRow(m.settings), i * OWN * 4));
@@ -301,12 +343,13 @@ export class Renderer {
         const gl = this.gl, base = this.developed!, v = (key: string) => (get(recipe, 'fx.' + key) as number) / 100, all = v('amount'), s = this.source!, aspect = s.width / s.height;
         const version = get(recipe, 'fx.depth') as string, found = version ? bitmaps({ id: DEPTH_MAP, kind: 'subject', mode: 'add', shape: {}, computedFor: version }) : null, depth = found?.version === version ? found : null;
         const lights = lamps(recipe).filter((l) => !l.off).slice(0, MAX_LAMPS), scene = lights.filter((l) => l.scene > 0), shining = lights.filter((l) => l.glow > 0 || l.rays > 0);
-        const place = (l: Lamp) => (depth && l.deep !== undefined ? l.deep / 100 : -1);
+        const place = (l: Lamp) => (depth && covered(l) ? (l.deep! < 0 ? stand(depth, [l.x, l.y]) : l.deep!) / 100 : -1);
+        const about = get(recipe, 'fx.surface') as string, felt = about && depth ? bitmaps({ id: SURFACE, kind: 'subject', mode: 'add', shape: {}, computedFor: about }) : null, surface = felt?.version === about ? felt : null, mirrored = surface ? lights.filter((l) => (l.reflect ?? 0) > 0) : [];
         const near = !!depth && (v('focusBlur') > 0 || v('mist') > 0 || scene.length > 0), glow = shining.length > 0 || ['bloom', 'halation', 'stars', 'dream'].some((k) => v(k) > 0);
-        if (all <= 0 || (!near && !glow)) { this.free(this.made); this.made = undefined; this.madeKey = ''; return base; }
+        if (all <= 0 || (!near && !glow && !mirrored.length)) { this.free(this.made); this.made = undefined; this.madeKey = ''; return base; }
         // Half the size is four times as fast, and looks the same when no more than that is shown.
         const size = shown <= .5 ? .5 : 1, width = Math.round(s.width * size), height = Math.round(s.height * size);
-        const key = JSON.stringify([size, this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth]);
+        const key = JSON.stringify([size, this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth, !!surface]);
         if (key === this.madeKey && this.made) return this.made;
         this.free(this.made); this.made = undefined;
         const map = depth ? this.depthOf(depth) : s.texture; let from = base;
@@ -317,6 +360,13 @@ export class Renderer {
             p.set({ uBlur: [v('focusBlur') * all, focus < 0 ? autoFocus(depth!) : focus / 100, v('focusRange')], uMist: [v('mist') * all, v('mistFrom'), v('mistWarm')], uAspect: aspect, uTall: small.height });
             p.int('uLamps', scene.length); p.list('uLamp', 3, scene.flatMap((l) => [l.x, l.y, strength(l.scene) * all])); p.list('uTone', 3, scene.flatMap(tone)); p.list('uAt', 1, scene.map(place));
             p.draw(to); this.free(small);
+        });
+        if (mirrored.length) next((to) => {
+            const small = this.smaller(from), lies = ground(depth!, surface!, aspect), lit = this.target(width, height), felt = this.surfaceOf(surface!);
+            const world = (name: string, code: string) => { const p = this.use(name, code); p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map); p.bind(3, 'uSurface', felt); p.set({ uAspect: aspect, uTall: small.height, uFlat: !!lies, uGround: lies ?? [0, 0, 1] }); return p; }, p = world('reflect', REFLECT);
+            p.int('uLamps', mirrored.length); p.list('uLamp', 4, mirrored.flatMap((l) => [l.x, l.y, (covered(l) && l.deep! >= 0 ? l.deep! : stand(depth!, [l.x, l.y])) / 100, lampSize(l.size)])); p.list('uTone', 3, mirrored.flatMap(tone)); p.list('uHow', 2, mirrored.flatMap((l) => [strength(l.reflect!) * all * 4, (l.wet ?? 50) / 100]));
+            p.draw(lit); const mean = this.mips(lit), copy = this.use('spread', SPREAD); copy.bind(0, 'uImage', lit.texture); copy.draw(mean); this.shrink(mean);
+            const b = world('bounce', BOUNCE); b.bind(4, 'uLight', lit.texture); b.bind(5, 'uSpread', mean.texture); b.draw(to); this.free(mean); this.free(lit); this.free(small);
         });
         if (glow) next((to) => {
             const small = this.smaller(from), bright = this.mips(from), b = this.use('bright', BRIGHT);
@@ -337,7 +387,7 @@ export class Renderer {
     private finish(recipe: Recipe, { bitmaps = () => null, overlay = null, uncropped = false }: { bitmaps?: Bitmaps; overlay?: string | null; uncropped?: boolean }, to: { frame: WebGLFramebuffer | null; width: number; height: number }) {
         if (!this.source) return;
         this.develop(recipe, bitmaps, overlay);
-        const s = this.source, v = (k: string) => num(recipe, k), k = Math.max(s.width, s.height) / 6000, frame = get(recipe, 'geometry.crop') as number[], full = orientedSize(recipe, s.width, s.height), picture = overlay ? this.developed! : this.effects(recipe, bitmaps, Math.max(to.width / full[0], to.height / full[1]) / (uncropped ? 1 : Math.max(frame[2], frame[3]))), blur = !uncropped && v('blur.amount') > 0;
+        const s = this.source, v = (k: string) => num(recipe, k), k = Math.max(s.width, s.height) / 6000, frame = get(recipe, 'geometry.crop') as number[], full = orientedSize(recipe, s.width, s.height), picture = overlay && overlay !== 'marked' ? this.developed! : this.effects(recipe, bitmaps, Math.max(to.width / full[0], to.height / full[1]) / (uncropped ? 1 : Math.max(frame[2], frame[3]))), blur = !uncropped && v('blur.amount') > 0;
         if (blur) { const key = this.developKey + '|' + (picture === this.developed ? '' : this.madeKey); if (!this.mip || this.mipKey !== key) { this.free(this.mip); this.mip = this.smaller(picture); this.mipKey = key; } }
         const p = this.use('finish', FINISH), at = (name: string) => [...get(recipe, name + '.center') as number[], v(name + '.shape') / 100];
         p.bind(0, 'uImage', picture.texture); p.bind(1, 'uMip', blur ? this.mip!.texture : picture.texture); p.int('uBlurKind', Math.max(0, BLURS.indexOf(get(recipe, 'blur.type') as never)));

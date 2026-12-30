@@ -4,19 +4,21 @@ window.key = (k, more) => dispatchEvent(new KeyboardEvent('keydown', { key: k, b
 window.slide = (label, v) => { const i = qa('.pe-panel input[type=range]').find((e) => e.getAttribute('aria-label') === label); if (!i) throw Error('no ' + label); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, v); i.dispatchEvent(new Event('input', { bubbles: true })); i.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })); return wait(70); };
 window.click = async (x, y) => { const p = q('.pe-picture'), c = q('.pe-picture canvas'), r = c.getBoundingClientRect(); p.setPointerCapture = () => {}; const o = { bubbles: true, pointerId: 1, button: 0, buttons: 1, clientX: r.left + r.width * x, clientY: r.top + r.height * y }; c.dispatchEvent(new PointerEvent('pointerdown', o)); await wait(20); c.dispatchEvent(new PointerEvent('pointerup', { ...o, buttons: 0 })); await wait(60); };
 window.depth = () => qa('.pe-panel input[type=range]').find((e) => e.getAttribute('aria-label') === 'Depth of the light')?.value;
-window.lightBehind = async (object, place) => { key('g'); await wait(120); text('.ps-btn', 'Add a light').click(); await wait(120); text('.ps-btn', 'Place the light').click(); await wait(50); await click(...place); text('.pe-tabs button', 'Behind something').click(); await wait(60); const hint = q('.pe-hint')?.textContent; await click(...object); const t = performance.now(), v = await until('the depth', () => depth(), 50000); await wait(200); return hint + ' ' + v + ', ' + Math.round(performance.now() - t) + ' ms'; };
-await go('p177'); const r = await lightBehind([.51, .6], [.52, .5]); await slide('Glow', 85); await slide('Size', 45); await wait(400); return r;
+window.red = () => Number(q('.pe-picture').dataset.marked ?? 0);
+window.over = async (x, y) => { const c = q('.pe-picture canvas'), r = c.getBoundingClientRect(); c.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientX: r.left + r.width * x, clientY: r.top + r.height * y })); };
+window.light = async (x, y) => { key('g'); await wait(120); text('.ps-btn', 'Add a light').click(); await wait(120); text('.ps-btn', 'Place the light').click(); await wait(60); if (!q('.pe-picture').style.cursor.includes('svg')) throw Error('no cursor'); await click(x, y); const t = performance.now(); await until('the depth', depth, 50000); await wait(200); return depth() + ', ' + Math.round(performance.now() - t) + ' ms'; };
+await go('p177'); const r = await light(.51, .6); await slide('Glow', 85); await slide('Size', 45); await slide('Light rays', 75); await wait(400); return 'behind by itself at ' + r;
 ----
-await slide('Light rays', 80); await slide('Glow', 60); await wait(500); return 'rays past the hiker';
+await slide('Depth of the light', 100); await wait(400); if (text('.pe-tabs button', 'In front').getAttribute('aria-pressed') !== 'true') throw Error('not in front'); return 'in front';
 ----
-await slide('Depth of the light', 100); await wait(400); return 'up close again';
+text('.pe-tabs button', 'Automatic').click(); await wait(300); const auto = depth(), was = red(); text('.ps-btn', 'Behind an object').click(); await wait(60); const t = performance.now(); await over(.52, .5); await until('red', () => red() > was + 1, 40000); await wait(100); return 'automatic ' + auto + ', red ' + was + ' to ' + red() + '% after ' + Math.round(performance.now() - t) + ' ms: ' + q('.pe-hint').textContent;
 ----
-await go('p1011'); const r = await lightBehind([.5, .55], [.5, .45]); await slide('Glow', 85); await slide('Size', 45); await wait(400); return r;
+const t = performance.now(); await over(.1, .8); await wait(1200); const other = red(); await over(.52, .5); await wait(1200); await click(.52, .5); await until('chosen', () => Number(depth()) >= 0 && !q('.pe-hint'), 20000); await wait(600); return 'elsewhere ' + other + '%, chosen ' + depth() + ', red ' + red();
 ----
-await slide('Light on the scene', 80); await wait(500); return 'light on the scene from behind';
+await wait(2400); return 'red gone: ' + red();
 ----
-await go('p1027'); const r = await lightBehind([.45, .5], [.3, .4]); await slide('Glow', 85); await slide('Size', 50); await wait(400); key('z', { ctrlKey: true }); key('z', { ctrlKey: true }); key('z', { ctrlKey: true }); await wait(300); const gone = depth() === undefined; for (let i = 0; i < 3; i++) key('z', { ctrlKey: true, shiftKey: true }); await wait(400); return r + ', undone: ' + gone + ', redone: ' + depth();
+await go('p1011'); const r = await light(.5, .3); await slide('Glow', 70); await slide('Light rays', 85); await slide('Light on the scene', 50); await wait(400); return r;
 ----
-await go('p10'); const r = await lightBehind([.52, .5], [.52, .42]); await slide('Glow', 85); await slide('Size', 40); await slide('Light rays', 60); await wait(400); return r;
+await go('p1027'); const r = await light(.45, .4); await slide('Glow', 80); await slide('Light rays', 80); await wait(400); key('z', { ctrlKey: true }); await wait(300); key('z', { ctrlKey: true, shiftKey: true }); await wait(300); return r;
 ----
-text('.pe-tabs button', 'In front').click(); await wait(400); if (depth() !== undefined) throw Error('still behind'); return 'in front';
+await go('p10'); const r = await light(.52, .5); await slide('Glow', 80); await slide('Light rays', 80); await wait(400); return r;

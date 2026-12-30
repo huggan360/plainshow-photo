@@ -130,7 +130,7 @@ class EditsController extends Controller {
     public function mask(int $fileId, string $part, int $album = 0): Response {
         return $this->answer(function () use ($fileId, $part, $album) {
             $this->edits->readable($this->me(), $fileId, $album);
-            return $this->picture($this->edits->mask($fileId, $part), 'image/png');
+            return $this->picture($this->edits->mask($fileId, $part), $part === 'clean' ? 'image/jpeg' : 'image/png');
         });
     }
 
@@ -139,7 +139,7 @@ class EditsController extends Controller {
     public function saveMask(int $fileId, string $part): Response {
         return $this->answer(function () use ($fileId, $part) {
             $this->edits->writable($this->me(), $fileId);
-            $this->edits->saveMask($fileId, $part, $this->body(4 * 1024 * 1024));
+            $this->edits->saveMask($fileId, $part, $this->body(Edits::MASK_LIMIT));
             return ['ok' => true];
         });
     }

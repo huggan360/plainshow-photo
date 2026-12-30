@@ -3,7 +3,9 @@
 #include <QtNetwork>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <numeric>
+#include <set>
 #include <onnxruntime_cxx_api.h>
 #include <vector>
 #ifdef Q_OS_WIN
@@ -26,6 +28,15 @@ constexpr File DECODER{"sam2.1_hiera_tiny_decoder.onnx", "c40f5aa7d37b681cd50048
 constexpr File DEPTH{"depth_anything_v2_small_fp16.onnx", "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04", 49642442, "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_fp16.onnx"};
 // Recognises what a photo is of: the picture half of CLIP ViT-B/32, MIT, by OpenAI.
 constexpr File SCENE{"clip_vit_b32_vision_quantized.onnx", "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299", 89117001, "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/6b7c523703ae26e39be4b03774966f8571c7f523/onnx/vision_model_quantized.onnx"};
+// What each surface is: PP-MobileSeg base, trained on ADE20K. Apache-2.0, by PaddlePaddle.
+constexpr File SURFACE{"pp-mobileseg-base.onnx", "7ce5e6dd5ca4496bab5b995dc14b6c5218d48f75c0abbb5c90093473614c033f", 24139151, "https://huggingface.co/srom5/pp-mobileseg-base-ade20k-onnx/resolve/3d2263fef56e6e9ad46292c76df5bde354ff9261/pp-mobileseg-base.onnx"};
+// How much the things it knows reflect, 0 to 1, by their number. Flat ones lie on the ground, and shine when wet.
+const std::map<int, float> SHINE{{2, 0.f}, {8, .85f}, {14, .3f}, {20, .75f}, {22, .4f}, {27, .95f}, {33, .4f}, {15, .4f}, {10, .35f}, {43, .4f}, {80, .7f}, {83, .65f}, {102, .7f}, {76, .5f}, {103, .5f}, {90, .65f}, {116, .6f}, {130, .8f}, {141, .8f}, {143, .8f}, {89, .8f}, {147, .9f}, {98, .85f}, {135, .7f}, {36, .7f}, {82, .7f}, {87, .5f}, {42, .3f}, {32, .3f}, {38, .35f}, {0, .15f}, {1, .2f}, {25, .15f}, {34, .15f}, {16, .05f}, {4, .05f}, {17, .06f}, {9, .05f}, {12, .08f}, {18, .05f}, {39, .05f}, {57, .04f}};
+const std::map<int, float> GROUND{{3, .8f}, {6, .9f}, {11, .88f}, {13, .5f}, {46, .35f}, {52, .75f}, {54, .9f}, {28, .1f}, {29, .1f}, {53, .6f}};
+// Water needs no rain to shine.
+const std::set<int> WATER{21, 26, 60, 109, 128};
+// Takes noise away: NAFNet, width 32, trained on SIDD. MIT, by megvii-research; written by ops/denoise.py.
+constexpr File DENOISE{"nafnet_sidd32_fp16.onnx", "7b76b92a035ab4820470878007e8d01e42f78d044f903931a4fa98662e84a6f6", 58801086, "https://github.com/huggan360/plainshow-photo/releases/download/models-1/nafnet_sidd32_fp16.onnx"};
 const QString LIGHT_SOURCE = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/";
 // What can be used without pushing other programs into swap.
 qint64 freeMemory() {
@@ -287,6 +298,65 @@ struct Segmenter::Models {
     return mask;
   }
 
+  // The photo in tiles that overlap and fade into each other. Only one row of them is in memory.
+  QByteArray clean(const Job &job) {
+    constexpr int T = 512, edge = 64;
+    const int w = job.size.width(), h = job.size.height();
+    fetch(DENOISE, job, 0, .15);
+    job.progress(.15, "Removing the noise");
+    auto &model = session(DENOISE);
+    auto starts = [](int length) {
+      std::vector<int> all{0};
+      while (all.back() + T < length) all.push_back(std::min(all.back() + T - edge, length - T));
+      return all;
+    };
+    const auto across = starts(w), down = starts(h);
+    auto from = reinterpret_cast<const uchar *>(job.picture.constData());
+    QByteArray out(job.picture.size(), Qt::Uninitialized);
+    auto to = reinterpret_cast<uchar *>(out.data());
+    auto mirror = [](int i, int length) { // a photo smaller than a tile goes back and forth
+      const int around = std::max(1, 2 * length - 2);
+      i %= around;
+      return i < length ? i : around - i;
+    };
+    Plane sum(size_t(w) * T * 3, 0.f), weight(size_t(w) * T, 0.f), data(size_t(T) * T * 3);
+    size_t n = 0;
+    for (size_t row = 0; row < down.size(); ++row) {
+      const int top = down[row];
+      for (const int left : across) {
+        if (*job.stop) throw Stopped{};
+        for (int y = 0; y < T; ++y) for (int x = 0; x < T; ++x) {
+          const uchar *p = from + (size_t(mirror(top + y, h)) * w + mirror(left + x, w)) * 4;
+          for (int c = 0; c < 3; ++c) data[(size_t(c) * T + y) * T + x] = p[c] / 255.f;
+        }
+        const auto made = floats(infer(model, data, T)[0]);
+        if (made.size() != data.size()) throw Problem{"The model gave an unexpected answer."};
+        for (int y = 0; y < std::min(T, h); ++y) for (int x = 0; x < std::min(T, w); ++x) {
+          const float a = float(std::min({x + 1, T - x, edge})) * float(std::min({y + 1, T - y, edge})) / (edge * edge);
+          const size_t at = size_t(y) * w + left + x;
+          for (int c = 0; c < 3; ++c) sum[at * 3 + c] += made[(size_t(c) * T + y) * T + x] * a;
+          weight[at] += a;
+        }
+        job.progress(.15 + .85 * double(++n) / double(across.size() * down.size()), "Removing the noise");
+      }
+      // What no later tile touches is ready; the rest moves up.
+      const int ready = (row + 1 < down.size() ? down[row + 1] : h) - top;
+      for (int y = 0; y < ready; ++y) for (int x = 0; x < w; ++x) {
+        const size_t at = size_t(y) * w + x;
+        uchar *p = to + (size_t(top + y) * w + x) * 4;
+        for (int c = 0; c < 3; ++c) p[c] = uchar(std::lround(std::clamp(sum[at * 3 + c] / weight[at], 0.f, 1.f) * 255));
+        p[3] = 255;
+      }
+      if (row + 1 < down.size()) {
+        std::copy(sum.begin() + ptrdiff_t(ready) * w * 3, sum.end(), sum.begin());
+        std::fill(sum.end() - ptrdiff_t(ready) * w * 3, sum.end(), 0.f);
+        std::copy(weight.begin() + ptrdiff_t(ready) * w, weight.end(), weight.begin());
+        std::fill(weight.end() - ptrdiff_t(ready) * w, weight.end(), 0.f);
+      }
+    }
+    return out;
+  }
+
   Plane find(const Job &job) {
     auto check = [&] { if (*job.stop) throw Stopped{}; };
     if (job.kind == "sky") {
@@ -320,6 +390,37 @@ struct Segmenter::Models {
       auto map = enlarge(depths.data(), side);
       follow(map, job.picture, 5, false);
       return map;
+    }
+    if (job.kind == "surface") { // 1 to 127 is how much it reflects, and 128 more for what lies flat; 0 is the sky
+      fetch(SURFACE, job, 0, .6);
+      job.progress(.65, "Feeling the surfaces");
+      auto &model = session(SURFACE);
+      check();
+      constexpr int side = 512, kinds = 150;
+      auto data = input(job.picture, side);
+      const auto score = floats(infer(model, data, side)[0]);
+      check();
+      if (score.size() != size_t(kinds) * side * side) throw Problem{"The model gave an unexpected answer."};
+      Plane out(size_t(N) * N);
+      std::vector<float> felt(size_t(side) * side);
+      for (size_t i = 0; i < felt.size(); ++i) {
+        float most = -1e9f, sum = 0, shine = 0, flat = 0, sky = 0;
+        for (int k = 0; k < kinds; ++k) most = std::max(most, score[size_t(k) * felt.size() + i]);
+        for (int k = 0; k < kinds; ++k) {
+          const float p = std::exp(score[size_t(k) * felt.size() + i] - most);
+          if (p < .01f) continue;
+          const bool water = WATER.contains(k), lies = GROUND.contains(k);
+          sum += p;
+          if (water || lies) flat += p;
+          if (k == 2) sky += p;
+          shine += p * (water ? .97f : lies ? GROUND.at(k) : SHINE.contains(k) ? SHINE.at(k) : .2f);
+        }
+        const float value = sky > sum / 2 ? 0 : std::clamp(shine / sum, 0.f, 1.f) * 126 + 1;
+        // Water is told from wet ground by its last step, see search() in src/ui/images.ts.
+        felt[i] = (sky > sum / 2 ? 0 : flat > sum / 2 ? 128 + value : value) / 255;
+      }
+      for (int y = 0; y < N; ++y) for (int x = 0; x < N; ++x) out[size_t(y) * N + x] = felt[size_t(y / 2) * side + x / 2];
+      return out;
     }
     if (job.kind == "scene") { // 512 numbers around the middle, which the page compares with its scenes
       fetch(SCENE, job, 0, .8);
@@ -375,10 +476,22 @@ void Segmenter::run(Job job) {
     QString error;
     try {
       if (*stop) throw Stopped{};
-      if (job.picture.size() != qsizetype(N) * N * 4) throw Problem{"The picture could not be read."};
-      auto mask = models->find(job);
-      out.resize(mask.size());
-      std::transform(mask.begin(), mask.end(), out.begin(), [](float v) { return char(uchar(std::lround(std::clamp(v, 0.f, 1.f) * 255))); });
+      if (job.size.isEmpty() || job.picture.size() != qsizetype(job.size.width()) * job.size.height() * 4) throw Problem{"The picture could not be read."};
+      if (job.kind == "clean") out = models->clean(job);
+      else {
+        auto mask = models->find(job);
+        if (job.kind == "depth") { // all first bytes, then all second ones: slopes need more than 256 steps
+          out.resize(mask.size() * 2);
+          for (size_t i = 0; i < mask.size(); ++i) {
+            const int v = int(std::lround(std::clamp(mask[i], 0.f, 1.f) * 65535));
+            out[qsizetype(i)] = char(uchar(v >> 8));
+            out[qsizetype(mask.size() + i)] = char(uchar(v & 255));
+          }
+        } else {
+          out.resize(mask.size());
+          std::transform(mask.begin(), mask.end(), out.begin(), [](float v) { return char(uchar(std::lround(std::clamp(v, 0.f, 1.f) * 255))); });
+        }
+      }
     } catch (const Stopped &) { error = "Stopped"; }
     catch (const Problem &problem) { error = problem.text; }
     catch (const std::exception &problem) { qWarning("Segmentation: %s", problem.what()); error = "The mask could not be made on this computer."; }

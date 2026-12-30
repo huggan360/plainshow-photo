@@ -295,9 +295,10 @@ int main(int argc, char **argv) {
       if (running.contains(id)) *running[id] = true;
       ok = true;
     }
-    if (what == "segment") { // segment/<job>/<kind>/<x>/<y>/<way>
+    if (what == "segment" || what == "denoise") { // segment/<job>/<kind>/<x>/<y>/<way> or denoise/<job>/<width>/<height>
       Segmenter::Job job;
-      job.kind = path.value(2);
+      job.kind = what == "denoise" ? QString("clean") : path.value(2);
+      if (what == "denoise") job.size = {path.value(2).toInt(), path.value(3).toInt()};
       job.point = {path.value(3).toDouble(), path.value(4).toDouble()};
       job.way = std::max(0, path.value(5).toInt());
       job.picture = body;

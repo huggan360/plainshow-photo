@@ -19,6 +19,19 @@ void main(){ vec4 c=texture(uImage,uv); o=vec4(uLinear?c.rgb*uScale:dec(c.rgb),1
 export const BLUR = HEAD + `uniform sampler2D uImage; uniform vec2 uStep;
 void main(){ vec3 s=vec3(0); float n=0.; for(int i=-12;i<=12;i++){ float w=exp(-float(i*i)/50.); s+=texture(uImage,uv+uStep*float(i)).rgb*w; n+=w; } o=vec4(s/n,1); }`;
 
+/** The photo as the denoising model gets it: encoded, and brighter when it is dark. */
+export const VIEW = HEAD + `uniform sampler2D uImage; uniform float uGain; void main(){ o=vec4(enc(min(texture(uImage,uv).rgb*uGain,1.)),1); }`;
+const AVERAGE = `uniform sampler2D uImage,uClean; uniform float uGain; uniform vec2 uPixel; uniform bool uFiner; // the photo as seen by one pixel of the clean one
+vec3 seen(vec2 p){ if(!uFiner) return enc(texture(uImage,p).rgb*uGain); vec3 s=vec3(0); for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++) s+=enc(texture(uImage,p+vec2(x,y)*uPixel/3.).rgb*uGain); return s/9.; }
+vec3 noiseAt(vec2 p){ vec3 e=seen(p); return (e-texture(uClean,p).rgb)*(1.-smoothstep(.93,.99,max(e.r,max(e.g,e.b)))); }`;
+/** The slow part of what the model changed. That is tone and color, which stay as they were. */
+export const DRIFT = HEAD + AVERAGE + `uniform vec2 uStep; void main(){ vec3 s=vec3(0); for(int y=0;y<6;y++)for(int x=0;x<6;x++) s+=noiseAt(uv+(vec2(x,y)-2.5)/6.*uStep); o=vec4(s/36.,1); }`;
+/** Takes the noise away, colored noise first, and leaves tone, color and clipped light alone. */
+export const CLEANED = HEAD + AVERAGE + `uniform sampler2D uDrift; uniform vec2 uAmount;
+void main(){ vec3 c=texture(uImage,uv).rgb,e=enc(c*uGain),n=noiseAt(uv)-texture(uDrift,uv).rgb; float l=dot(n,L); e-=l*uAmount.x+(n-l)*uAmount.y;
+ vec3 q=fract(vec3(gl_FragCoord.xyx)*.1031); q+=dot(q,q.yzx+33.33); e+=(fract((q.x+q.y)*q.z)-.5)/255.*uAmount.x; // no steps in smooth skies
+ o=vec4(dec(e)/uGain,1); }`;
+
 /** One part of a mask, combined with the parts before it. */
 export const MASK = HEAD + `uniform sampler2D uPrev,uImage,uShape; uniform int uKind,uMode; uniform bool uInvert; uniform vec4 uA,uB; uniform float uAspect;
 void main(){ float m=0.; vec2 p=uv;

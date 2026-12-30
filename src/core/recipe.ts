@@ -11,7 +11,7 @@ export type Settings = Record<string, Json>;
 
 export type MaskKind = 'subject' | 'sky' | 'background' | 'person' | 'object' | 'brush' | 'linear' | 'radial' | 'color' | 'luminance';
 /** What a model can be asked for: a mask, or how far away everything is. */
-export type AiKind = MaskKind | 'depth';
+export type AiKind = MaskKind | 'depth' | 'clean' | 'surface';
 export type MaskPart = { id: string; kind: MaskKind; mode: 'add' | 'subtract' | 'intersect'; invert?: boolean; shape: Settings; /** The photo version an AI part was computed for. */ computedFor?: string };
 export type Mask = { id: string; name: string; visible: boolean; amount: number; order: number; parts: MaskPart[]; settings: Settings };
 export type Recipe = { version: number; settings: Settings; masks: Record<string, Mask> };
@@ -29,11 +29,13 @@ export const DEFAULTS: Readonly<Settings> = Object.freeze({
     ...Object.fromEntries(['shadows', 'midtones', 'highlights', 'global'].flatMap((r) => ['hue', 'sat', 'lum'].map((k) => [`grade.${r}.${k}`, 0]))),
     'grade.blending': 50, 'grade.balance': 0,
     'detail.sharpen': 0, 'detail.radius': 1, 'detail.masking': 0, 'detail.noise': 0, 'detail.colorNoise': 0,
+    // How much of the picture the denoising model made is used, and the photo version it was made for.
+    'detail.ai': 0, 'detail.aiFor': '',
     'lens.distortion': 0, 'lens.vignette': 0, 'lens.defringe': 0,
     'effects.vignette': 0, 'effects.midpoint': 50, 'effects.feather': 50, 'effects.shape': 0, 'effects.center': [.5, .5], 'effects.grain': 0, 'effects.grainSize': 25,
     'blur.amount': 0, 'blur.type': 'soft', 'blur.midpoint': 25, 'blur.feather': 60, 'blur.shape': 0, 'blur.center': [.5, .5], 'blur.angle': 0,
     // The Effects tab. Places are in the original's frame; `fx.depth` is the photo version a depth map was made for.
-    'fx.amount': 100, 'fx.depth': '',
+    'fx.amount': 100, 'fx.depth': '', 'fx.surface': '',
     'fx.lights': [], // see Lamp; the seven after it are how one light was kept before v0.3.0
     'fx.sun': 0, 'fx.sunSize': 40, 'fx.sunWarm': 40, 'fx.sunPoint': [.5, .2], 'fx.rays': 0, 'fx.raysLength': 60, 'fx.relight': 0,
     'fx.bloom': 0, 'fx.bloomFrom': 60, 'fx.bloomSize': 50, 'fx.bloomWarm': 10, 'fx.halation': 0,
@@ -56,6 +58,7 @@ export const GROUPS = [
     { id: 'curve', prefixes: ['curve.'], on: true },
     { id: 'mixer', prefixes: ['mixer.'], on: true },
     { id: 'grading', prefixes: ['grade.'], on: true },
+    { id: 'noise', prefixes: ['detail.noise', 'detail.colorNoise', 'detail.ai'], on: true },
     { id: 'detail', prefixes: ['detail.'], on: true },
     { id: 'lens', prefixes: ['lens.'], on: true },
     { id: 'effects', prefixes: ['effects.', 'blur.'], on: true },
@@ -91,6 +94,15 @@ export function set(recipe: Recipe, changes: Settings): Recipe {
 
 export const isEdited = (recipe: Recipe) => Object.keys(recipe.settings).length > 0 || Object.keys(recipe.masks).length > 0;
 
+/** What the models made for one photo: never part of a look, and the same whatever the photo looks like. */
+export const BOUND: ReadonlySet<string> = new Set(['fx.depth', 'fx.surface', 'detail.aiFor']);
+/** This edit with what was already made for the photo, taken from another edit of it. */
+export function rebind(recipe: Recipe, from: Recipe): Recipe {
+    const settings = Object.fromEntries(Object.entries(recipe.settings).filter(([key]) => !BOUND.has(key)));
+    for (const { key, uses } of MADE) if (uses(recipe) && from.settings[key]) settings[key] = from.settings[key];
+    return { ...recipe, settings };
+}
+
 export type Clip = { groups: GroupId[]; settings: Settings; masks: Mask[] };
 const groupOf = (key: string): GroupId | undefined => GROUPS.find((g) => g.prefixes.some((p) => key.startsWith(p)))?.id;
 const maskGroup = (mask: Mask): GroupId => (mask.parts.some((p) => isAi(p.kind)) ? 'aiMasks' : 'manualMasks');
@@ -98,7 +110,7 @@ const maskGroup = (mask: Mask): GroupId => (mask.parts.some((p) => isAi(p.kind))
 export function copy(recipe: Recipe, groups: GroupId[]): Clip {
     return structuredClone({
         groups,
-        settings: Object.fromEntries(Object.entries(recipe.settings).filter(([key]) => { const g = groupOf(key); return key !== 'fx.depth' && g !== undefined && groups.includes(g); })),
+        settings: Object.fromEntries(Object.entries(recipe.settings).filter(([key]) => { const g = groupOf(key); return !BOUND.has(key) && g !== undefined && groups.includes(g); })),
         masks: Object.values(recipe.masks).filter((mask) => groups.includes(maskGroup(mask))),
     });
 }
@@ -133,18 +145,17 @@ export type Fitted = { light?: Settings; effects?: Settings };
  * add to; for the rest its own word counts.
  */
 export function look(target: Recipe, clip: Clip, fitted: Fitted = {}, keep = false, newId: () => string = () => crypto.randomUUID()): Recipe {
-    const kept = Object.fromEntries(Object.entries(target.settings).filter(([key]) => (keep && key !== 'fx.depth') || OWN.some((p) => key.startsWith(p)))), mine = Object.fromEntries(Object.entries(clip.settings).filter(([key]) => key !== 'fx.depth'));
+    const kept = Object.fromEntries(Object.entries(target.settings).filter(([key]) => (keep && !BOUND.has(key)) || OWN.some((p) => key.startsWith(p)))), mine = Object.fromEntries(Object.entries(clip.settings).filter(([key]) => !BOUND.has(key)));
     const ground = Object.fromEntries(Object.entries(fitted.light ?? {}).filter(([key]) => /^(light|wb)\./.test(key) || mine[key] === undefined).map(([key, value]) => { const most = key === 'light.exposure' ? 5 : 100; return [key, Math.min(most, Math.max(-most, (value as number) + ((mine[key] as number | undefined) ?? 0)))]; }));
     const next = set({ ...target, settings: kept }, structuredClone({ ...fitted.effects, ...mine, ...ground })), kinds = (mask: Mask) => mask.parts.map((p) => p.kind + p.mode + !!p.invert).join();
     // Using the same preset twice must not leave its masks twice.
     const old = keep ? Object.values(target.masks).filter((m) => !clip.masks.some((c) => c.name === m.name && kinds(c) === kinds(m))) : [];
     const done = paste({ ...next, masks: Object.fromEntries(old.map((m) => [m.id, m])) }, { groups: [], settings: {}, masks: clip.masks }, newId);
-    // The depth of this photo is the same whatever it looks like.
-    return usesDepth(done) && target.settings['fx.depth'] ? { ...done, settings: { ...done.settings, 'fx.depth': target.settings['fx.depth'] } } : done;
+    return rebind(done, target);
 }
 
 /** Settings that say how something looks, not how much of it there is. */
-const HOW = /^(profile|grade\..*\.hue|grade\.(blending|balance)|detail\.(radius|masking)|effects\.(midpoint|feather|shape|center|grainSize)|blur\.(?!amount)|fx\.(depth|amount|focus|\w+(Size|Warm|Points?|Angle|Hue|From|Length|Range))$|retro\.frame)/;
+const HOW = /^(profile|grade\..*\.hue|grade\.(blending|balance)|detail\.(radius|masking|aiFor)|effects\.(midpoint|feather|shape|center|grainSize)|blur\.(?!amount)|fx\.(depth|surface|amount|focus|\w+(Size|Warm|Points?|Angle|Hue|From|Length|Range))$|retro\.frame)/;
 /** The way from one edit to another: 0 is `from`, 1 is `to`, and a bit more than 1 goes further the same way. */
 export function blend(from: Recipe, to: Recipe, k: number): Recipe {
     if (k <= 0) return from; const settings: Settings = {}, line = (points: number[][], x: number) => { const i = Math.max(1, points.findIndex((p) => p[0] >= x)), [a, b] = [points[i - 1], points[i]]; return a[1] + (b[1] - a[1]) * (b[0] > a[0] ? Math.min(1, Math.max(0, (x - a[0]) / (b[0] - a[0]))) : 0); };
@@ -153,15 +164,17 @@ export function blend(from: Recipe, to: Recipe, k: number): Recipe {
         if (HOW.test(key) || same(a, b)) settings[key] = b;
         else if (typeof a === 'number' && typeof b === 'number') { const most = key === 'light.exposure' ? 5 : 100, v = Math.min(most, Math.max(a >= 0 && b >= 0 ? 0 : -most, a + (b - a) * k)); settings[key] = Math.round(v * (most === 5 ? 100 : 1)) / (most === 5 ? 100 : 1); }
         else if (key.startsWith('curve.')) settings[key] = (b as number[][]).map(([x, y]) => { const was = line(a as number[][], x); return [x, Math.min(1, Math.max(0, was + (y - was) * k))]; });
-        else if (key === 'fx.lights') settings[key] = (b as unknown as Lamp[]).map((l) => ({ ...l, glow: Math.min(100, l.glow * k), rays: Math.min(100, l.rays * k), scene: Math.min(100, l.scene * k) })) as unknown as Json;
+        else if (key === 'fx.lights') settings[key] = (b as unknown as Lamp[]).map((l) => ({ ...l, glow: Math.min(100, l.glow * k), rays: Math.min(100, l.rays * k), scene: Math.min(100, l.scene * k), ...(l.reflect ? { reflect: Math.min(100, l.reflect * k) } : {}) })) as unknown as Json;
         else settings[key] = b;
     }
     return { ...set({ ...to, settings: {} }, settings), masks: Object.fromEntries(Object.entries(to.masks).map(([id, m]) => [id, from.masks[id] ? m : { ...m, amount: Math.min(100, m.amount * k) }])) };
 }
 
 /** A light source in the picture. Strengths and size go from 0 to 100, hue is in degrees, and `sat` is how colored it is. */
-export type Lamp = { x: number; y: number; glow: number; size: number; hue: number; sat: number; rays: number; length: number; /** Light it throws on the scene; needs the depth. */ scene: number; /** How close it is, 0 (far away) to 100: what is closer covers it. Without this it is in front of everything. */ deep?: number; off?: boolean };
-export const MAX_LAMPS = 6;
+export type Lamp = { x: number; y: number; glow: number; size: number; hue: number; sat: number; rays: number; length: number; /** Light it throws on the scene; needs the depth. */ scene: number; /** How close it is, 0 (far away) to 100 (in front): what is closer covers it. AUTO finds its place in the depth map; without this it is in front of everything, as before lights had a depth. */ deep?: number; /** How much of it the surfaces throw back, and how wet the ground is: 50 is as the photo shows it. */ reflect?: number; wet?: number; off?: boolean };
+export const MAX_LAMPS = 6, AUTO = -1;
+/** Whether something in the photo can cover the light. */
+export const covered = (l: Lamp) => l.deep !== undefined && l.deep < 100;
 /** Strength as it is drawn: a slider's first steps are barely visible, also at night. `finer` is the way back. */
 export const strength = (v: number) => (v / 100) ** 2.2, finer = (v: number) => Math.round(Math.max(0, v) ** (1 / 2.2) * 100);
 export const lampSize = (v: number) => .006 + .394 * (v / 100) ** 2;
@@ -175,25 +188,33 @@ export function lamps(recipe: Recipe): Lamp[] {
 export const withLamps = (all: Lamp[]): Settings => ({ 'fx.lights': all as unknown as Json, ...Object.fromEntries(['sun', 'sunSize', 'sunWarm', 'sunPoint', 'rays', 'raysLength', 'relight'].map((k) => ['fx.' + k, DEFAULTS['fx.' + k]])) });
 
 /** Effects that look at how far away things are. Without a depth map they show nothing. */
-export const usesDepth = (recipe: Recipe) => ['fx.focusBlur', 'fx.mist'].some((key) => (get(recipe, key) as number) > 0) || lamps(recipe).some((l) => !l.off && (l.scene > 0 || (l.deep !== undefined && (l.glow > 0 || l.rays > 0))));
+export const usesDepth = (recipe: Recipe) => ['fx.focusBlur', 'fx.mist'].some((key) => (get(recipe, key) as number) > 0) || lamps(recipe).some((l) => !l.off && (l.scene > 0 || (l.reflect ?? 0) > 0 || (covered(l) && (l.glow > 0 || l.rays > 0))));
 /** The depth map is kept beside the masks under this name. */
 export const DEPTH_MAP = 'depth';
+/** The photo without its noise, as the denoising model made it. Kept there too. */
+export const CLEAN = 'clean';
+export const usesClean = (recipe: Recipe) => (get(recipe, 'detail.ai') as number) > 0;
+/** How much each surface reflects, and in the upper half of the values, that it lies flat. */
+export const SURFACE = 'surface';
+export const usesSurface = (recipe: Recipe) => lamps(recipe).some((l) => !l.off && (l.reflect ?? 0) > 0);
+/** What is made once for a photo and shared by all that uses it. `key` holds the version it was made for. */
+export const MADE = [{ id: DEPTH_MAP, kind: 'depth', key: 'fx.depth', uses: usesDepth }, { id: SURFACE, kind: 'surface', key: 'fx.surface', uses: usesSurface }, { id: CLEAN, kind: 'clean', key: 'detail.aiFor', uses: usesClean }] as const;
 
 /** Every picture the edit needs from an AI model, and the photo version it was made for. */
 export const aiParts = (recipe: Recipe): { mask: string; part: string; kind: AiKind; computedFor?: string }[] => [
     ...Object.values(recipe.masks).flatMap((mask) => mask.parts.filter((part) => isAi(part.kind)).map((part) => ({ mask: mask.id, part: part.id, kind: part.kind, computedFor: part.computedFor }))),
-    ...(usesDepth(recipe) ? [{ mask: '', part: DEPTH_MAP, kind: 'depth' as const, computedFor: get(recipe, 'fx.depth') as string }] : []),
+    ...MADE.filter((m) => m.uses(recipe)).map(({ id, kind, key }) => ({ mask: '', part: id, kind, computedFor: get(recipe, key) as string })),
 ];
 /** Those that still have to be computed for this version of the photo. */
 export const pendingAi = (recipe: Recipe, photoVersion: string) => aiParts(recipe).filter((part) => part.computedFor !== photoVersion).map(({ mask, part, kind }) => ({ mask, part, kind }));
 /** The edit without what the models found, so that they look again. New names, because devices keep masks under theirs. */
 export const forget = (recipe: Recipe, newId: () => string): Recipe => {
-    const { ['fx.depth']: _, ...settings } = recipe.settings;
+    const { ['fx.depth']: _, ['fx.surface']: __, ...settings } = recipe.settings;
     return { ...recipe, settings, masks: Object.fromEntries(Object.entries(recipe.masks).map(([id, m]) => [id, { ...m, parts: m.parts.map(({ computedFor, ...p }) => (isAi(p.kind) ? { ...p, id: newId() } : p)) }])) };
 };
 /** The edit once these parts are there. */
 export const withAi = (recipe: Recipe, parts: ReadonlySet<string>, version: string): Recipe => ({
-    ...recipe, settings: parts.has(DEPTH_MAP) ? { ...recipe.settings, 'fx.depth': version } : recipe.settings,
+    ...recipe, settings: { ...recipe.settings, ...Object.fromEntries(MADE.filter((m) => parts.has(m.id)).map((m) => [m.key, version])) },
     masks: Object.fromEntries(Object.entries(recipe.masks).map(([id, m]) => [id, { ...m, parts: m.parts.map((p) => (parts.has(p.id) ? { ...p, computedFor: version } : p)) }])),
 });
 

@@ -1,4 +1,4 @@
-import { finer, withLamps } from './recipe.ts';
+import { AUTO, finer, withLamps } from './recipe.ts';
 import type { Lamp, Settings } from './recipe.ts';
 import { guess, isSkin, taste } from './scene.ts';
 import type { Kinds } from './scene.ts';
@@ -120,13 +120,55 @@ export function mood(kind: Mood, image: Picture, deep: boolean): Settings {
     // A photo that is bright already needs less light added.
     const k = clamp(1.25 - at(.75) * .75, .5, 1.1) * clamp(1.75 - at(.5) * 1.5, .3, 1), n = (v: number) => whole(v * k), up = (v: number) => finer(n(v) / 100), lamp = (more: Partial<Lamp>): Settings => withLamps([{ x: sun[0], y: sun[1], glow: 0, size: 60, hue: 33, sat: 40, rays: 0, length: 70, scene: 0, ...more }]);
     switch (kind) {
-        case 'golden': return { ...lamp({ glow: up(dark ? 14 : 42), size: dark ? 45 : 65, rays: up(dark ? 20 : 45), scene: deep ? up(30) : 0 }), 'fx.bloom': n(30), 'fx.bloomFrom': from, 'fx.bloomSize': 65, 'fx.bloomWarm': 50 };
+        case 'golden': return { ...lamp({ glow: up(dark ? 14 : 42), size: dark ? 45 : 65, rays: up(dark ? 20 : 45), scene: deep ? up(30) : 0, ...(deep ? { deep: AUTO } : {}) }), 'fx.bloom': n(30), 'fx.bloomFrom': from, 'fx.bloomSize': 65, 'fx.bloomWarm': 50 };
         case 'dream': return { 'fx.dream': n(60), 'fx.dreamSize': 55, 'fx.bloom': n(28), 'fx.bloomFrom': from, 'fx.bloomSize': 70, 'fx.bloomWarm': 15 };
         case 'night': return { 'fx.bloom': dark ? 38 : n(30), 'fx.bloomFrom': Math.max(from, 72), 'fx.bloomSize': 18, 'fx.bloomWarm': 8, 'fx.stars': dark ? 38 : n(30), 'fx.starsPoints': 3, 'fx.starsLength': 35, 'fx.starsAngle': 15, 'fx.halation': dark ? 40 : n(25) };
         case 'film': return { 'fx.halation': n(45), 'fx.bloom': n(18), 'fx.bloomFrom': from, 'fx.bloomWarm': 30, 'fx.leak': n(dark ? 8 : 38), 'fx.leakAngle': sun[0] < .5 ? 180 : 0, 'fx.leakHue': 18 };
-        case 'mist': return { 'fx.mist': 40, 'fx.mistFrom': 35, 'fx.mistWarm': 5, 'fx.dream': n(18), ...lamp({ rays: up(45), length: 75, sat: 15 }) };
+        case 'mist': return { 'fx.mist': 40, 'fx.mistFrom': 35, 'fx.mistWarm': 5, 'fx.dream': n(18), ...lamp({ rays: up(45), length: 75, sat: 15, deep: AUTO }) };
         case 'depth': return { 'fx.focusBlur': 55, 'fx.focusRange': 25, 'fx.focus': -1 };
     }
+}
+
+const splits = new WeakMap<Uint8Array, number>();
+/** The depth that best parts what is near from what is far, 0 to 255 (Otsu's method). */
+function split(depth: Map8): number {
+    const had = splits.get(depth.data); if (had !== undefined) return had;
+    const bins = new Float64Array(256), step = Math.max(1, Math.floor(depth.data.length / 60000)); let n = 0, sum = 0; for (let i = 0; i < depth.data.length; i += step) { bins[depth.data[i]]++; n++; sum += depth.data[i]; }
+    let best = 255, most = 0, under = 0, low = 0;
+    for (let v = 0; v < 255; v++) { under += bins[v]; low += v * bins[v]; if (!under || under === n) continue; const apart = low / under - (sum - low) / (n - under), score = under * (n - under) * apart * apart; if (score > most) { most = score; best = v; } }
+    splits.set(depth.data, best); return best;
+}
+/**
+ * How close a light at this place is when nobody has said, 0 to 100. It stands by what is there, so all that is
+ * closer covers it. On the subject itself, or anything else near, it goes behind that instead.
+ */
+export function stand(depth: Map8, point: [number, number]): number {
+    const { data, width: w, height: h } = depth, x = Math.round(clamp(point[0], 0, 1) * (w - 1)), y = Math.round(clamp(point[1], 0, 1) * (h - 1)), r = Math.max(1, Math.round(Math.max(w, h) * .012)), seen: number[] = [];
+    for (let j = -r; j <= r; j += Math.max(1, r >> 2)) for (let i = -r; i <= r; i += Math.max(1, r >> 2)) seen.push(data[clamp(y + j, 0, h - 1) * w + clamp(x + i, 0, w - 1)]);
+    const here = seen.sort((a, b) => a - b)[seen.length >> 1], near = split(depth);
+    return here > near ? behind(depth, null, [clamp(point[0], 0, 1), clamp(point[1], 0, 1)]) : Math.min(here / 2.55 + 4, Math.max(near / 2.55, here / 2.55 + 1));
+}
+
+const planes = new WeakMap<Uint8Array, [number, number, number] | null>();
+/**
+ * The plane the ground lies in, as REFLECT needs it: one over the distance is a*x + b*y + c, with x and y from the
+ * middle of the picture in its heights. Null when there is little ground, or it does not lie flat.
+ */
+export function ground(depth: Map8, surface: Map8, aspect: number): [number, number, number] | null {
+    const had = planes.get(surface.data); if (had !== undefined) return had;
+    const seen: number[][] = [], S = 96; for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+        const u = (x + .5) / S, v = (y + .5) / S, at = (m: Map8) => m.data[Math.floor(v * m.height) * m.width + Math.floor(u * m.width)]; if (at(surface) > 127) seen.push([(u - .5) * aspect, v - .5, at(depth) / 255 + .04]);
+    }
+    let plane: [number, number, number] | null = null, used = seen;
+    for (let turn = 0; turn < 4 && used.length > 150; turn++) {
+        const m = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]; for (const [x, y, d] of used) { const r = [x, y, 1, d]; for (let i = 0; i < 3; i++) for (let j = 0; j < 4; j++) m[i][j] += r[i] * r[j]; }
+        for (let i = 0; i < 3; i++) m[i][i] += 1e-6 * used.length;
+        for (let i = 0; i < 3; i++) { const p = m[i][i]; for (let j = i; j < 4; j++) m[i][j] /= p; for (let k = 0; k < 3; k++) if (k !== i) { const f = m[k][i]; for (let j = i; j < 4; j++) m[k][j] -= f * m[i][j]; } }
+        const [a, b, c] = plane = [m[0][3], m[1][3], m[2][3]]; used = seen.filter(([x, y, d]) => Math.abs(a * x + b * y + c - d) < .12 - turn * .02);
+    }
+    // Ground comes closer towards the bottom of the picture.
+    if (plane && (plane[1] < .15 || Math.abs(plane[0]) > plane[1] * 1.2 || used.length < seen.length * .5)) plane = null;
+    planes.set(surface.data, plane); return plane;
 }
 
 /** Presets on two devices since they last met, joined: what either added stays, what either deleted goes. */

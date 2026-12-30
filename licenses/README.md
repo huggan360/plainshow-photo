@@ -18,4 +18,6 @@ The AI models are not part of this repository or its archives. The program downl
 | SAM 2.1 tiny (object) | Apache 2.0 | gamut-models |
 | Depth Anything V2 Small (depth) | Apache 2.0 | [onnx-community](https://huggingface.co/onnx-community/depth-anything-v2-small) |
 | CLIP ViT-B/32 (what a photo is of) | MIT, OpenAI | [Xenova](https://huggingface.co/Xenova/clip-vit-base-patch32) |
+| NAFNet, width 32, SIDD (denoise) | MIT, see `nafnet-LICENSE.txt` | [megvii-research](https://github.com/megvii-research/NAFNet), converted with `ops/denoise.py` and kept in this repository's `models-1` release |
+| PP-MobileSeg base, ADE20K (what surfaces are made of) | Apache 2.0, PaddlePaddle | [srom5](https://huggingface.co/srom5/pp-mobileseg-base-ade20k-onnx) |
 | IS-Net (subject, light) | Apache 2.0 | [rembg](https://github.com/danielgatis/rembg/releases) |

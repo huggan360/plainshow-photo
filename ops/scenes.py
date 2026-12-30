@@ -32,14 +32,17 @@ SCENES = {
     "detail": ["a close-up photo of a texture", "a photo of a surface such as stone, wood or asphalt", "a photo of an object on a table"],
     "paper": ["a scan of a document with text", "a screenshot of a computer screen", "a photo of a page in a book"],
 }
+WET = ["a photo of a wet street after rain with reflections of lights", "a photo of wet asphalt with puddles", "a photo of a rainy street at night with reflections"]
+DRY = ["a photo of a dry street", "a photo of dry asphalt", "a photo of a street at night, dry road"]
 if __name__ == "__main__":
     folder = Path(sys.argv[1]); words = Tokenizer.from_file(str(folder / "tokenizer.json")); words = words.compile() if hasattr(words, "compile") else words  # needed since tokenizers 1.0
     model = ort.InferenceSession(str(folder / "text_model_fp16.onnx"), providers=["CPUExecutionProvider"])
     rows = []
-    for lines in SCENES.values():
+    for lines in [*SCENES.values(), WET, DRY]:
         each = []
         for line in lines:
             v = model.run(["text_embeds"], {"input_ids": np.array([words.encode(line).ids], np.int64)})[0][0].astype(np.float32); each.append(v / np.linalg.norm(v))
         mean = np.mean(each, 0); rows.append(mean / np.linalg.norm(mean))
     rows = np.array(rows); packed = np.round(rows / np.abs(rows).max(1, keepdims=True) * 127).astype(np.int8)
-    Path("src/core/scenes.data.ts").write_text("// Written by ops/scenes.py; change the descriptions there.\nexport const SCENES = " + str(list(SCENES)).replace('"', "'") + " as const;\n/** One row of 512 signed bytes for each scene. */\nexport const DESCRIBED = '" + base64.b64encode(packed.tobytes()).decode() + "';\n")
+    packed, wet = packed[:-2], np.round(rows[-2:] / np.abs(rows[-2:]).max() * 127).astype(np.int8)
+    Path("src/core/scenes.data.ts").write_text("// Written by ops/scenes.py; change the descriptions there.\nexport const SCENES = " + str(list(SCENES)).replace('"', "'") + " as const;\n/** One row of 512 signed bytes for each scene. */\nexport const DESCRIBED = '" + base64.b64encode(packed.tobytes()).decode() + "';\n/** Two more: wet ground, and dry. */\nexport const WETNESS = '" + base64.b64encode(wet.tobytes()).decode() + "';\n")

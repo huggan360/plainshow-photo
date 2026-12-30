@@ -1,0 +1,24 @@
+window.wait = (ms) => new Promise((r) => setTimeout(r, ms)); window.q = (s) => document.querySelector(s); window.qa = (s) => [...document.querySelectorAll(s)]; window.until = async (what, test, ms = 30000) => { const end = performance.now() + ms; for (;;) { let v; try { v = await test(); } catch {} if (v) return v; if (performance.now() > end) throw Error('waited for ' + what + ' ' + (q('.pe-error')?.textContent ?? '')); await wait(40); } };
+window.go = async (name) => { (await until(name, () => qa('.pe-thumb').find((e) => e.title === name + '.jpg'))).click(); await wait(150); await until('open', () => q('.pe-picture').style.visibility === 'visible' && q('.pe-bar__name').textContent.includes(name)); };
+window.key = (k, more) => dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, ...more })); window.text = (sel, x) => qa(sel).find((e) => e.textContent.trim() === x);
+window.slide = (label, v) => { const i = qa('.pe-panel input[type=range]').find((e) => e.getAttribute('aria-label') === label); if (!i) throw Error('no ' + label); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, v); i.dispatchEvent(new Event('input', { bubbles: true })); i.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })); return wait(70); };
+window.click = async (x, y) => { const p = q('.pe-picture'), c = q('.pe-picture canvas'), r = c.getBoundingClientRect(); p.setPointerCapture = () => {}; const o = { bubbles: true, pointerId: 1, button: 0, buttons: 1, clientX: r.left + r.width * x, clientY: r.top + r.height * y }; c.dispatchEvent(new PointerEvent('pointerdown', o)); await wait(20); c.dispatchEvent(new PointerEvent('pointerup', { ...o, buttons: 0 })); await wait(60); };
+window.depth = () => qa('.pe-panel input[type=range]').find((e) => e.getAttribute('aria-label') === 'Depth of the light')?.value;
+
+window.over = async (x, y) => { const c = q('.pe-picture canvas'), r = c.getBoundingClientRect(); c.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientX: r.left + r.width * x, clientY: r.top + r.height * y })); };
+window.light = async (x, y) => { key('g'); await wait(120); text('.ps-btn', 'Add a light').click(); await wait(120); text('.ps-btn', 'Place the light').click(); await wait(60); if (!q('.pe-picture').style.cursor.includes('svg')) throw Error('no cursor'); await click(x, y); const t = performance.now(); await until('the depth', depth, 50000); await wait(200); return depth() + ', ' + Math.round(performance.now() - t) + ' ms'; };
+window.meta = () => q('.pe-meta').textContent; await until('open', () => q('.pe-picture')?.style.visibility === 'visible', 50000); await wait(300); return 'ready';
+----
+key('g'); await wait(120); text('.ps-btn', 'Add a light').click(); await wait(100); text('.ps-btn', 'Place the light').click(); await wait(60); await click(.55, .3); await slide('Reflections', 0); await until('depth', depth, 40000); await slide('Glow', 55); await slide('Size', 25); await wait(500); return 'no reflections ' + depth();
+----
+const t = performance.now(); await slide('Reflections', 70); await wait(300); await until('surfaces', () => !document.body.textContent.includes('Feeling the surfaces') && !document.body.textContent.includes('Preparing'), 40000); await wait(900); return Math.round(performance.now() - t) + ' ms';
+----
+await slide('Wet ground', 100); await wait(500); return 'wetter';
+----
+text('.pe-tabs button', 'Over the photo').click(); await wait(500); const m = q('.pe-mesh'); if (Number(m.dataset.hits) < 20) throw Error('few hits ' + m.dataset.hits); return 'mesh over the photo, ' + m.dataset.hits + ' of ' + m.dataset.rays + ' rays land';
+----
+text('.pe-tabs button', 'Turn it').click(); await wait(600); return 'turned';
+----
+text('.pe-mesh__views button', 'From the side').click(); await wait(400); const c = q('.pe-mesh canvas'), r = c.getBoundingClientRect(), was = Number(depth()), aspect = r.width / r.height, yaw = 1.45, X = (.55 - .5) * aspect, z = -X * Math.sin(yaw) + (was / 100 - .4) * Math.cos(yaw), x = r.left + r.width / 2 + (X * Math.cos(yaw) + (was / 100 - .4) * Math.sin(yaw)) * .78 * r.height, y = r.top + r.height / 2 + ((.3 - .5) * Math.cos(.12) + z * Math.sin(.12)) * .78 * r.height; c.setPointerCapture = () => {}; const go = (type, dx, buttons) => c.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, button: 0, buttons, clientX: x + dx, clientY: y })); go('pointerdown', 0, 1); await wait(30); go('pointermove', r.height * .15, 1); await wait(60); go('pointerup', r.height * .15, 0); await wait(400); if (Number(depth()) < was + 8) throw Error('depth ' + was + ' to ' + depth()); return 'light dragged from the side: ' + was + ' to ' + depth();
+----
+text('.pe-tabs button', 'Off').click(); await wait(400); if (q('.pe-mesh')) throw Error('still there'); return 'off';

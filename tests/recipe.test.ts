@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { guess, mostly, recognise, taste } from '../src/core/scene.ts';
+import { noiseOf, ranked, STYLES, suggest } from '../src/core/suggest.ts';
+import { guess, mostly, recognise, taste, wetness } from '../src/core/scene.ts';
 import type { Kinds, Scene } from '../src/core/scene.ts';
 import { DESCRIBED, SCENES } from '../src/core/scenes.data.ts';
-import { autoFocus, behind, autoLight, brightest, joinPresets, levels, mood } from '../src/core/auto.ts';
+import { autoFocus, behind, autoLight, brightest, ground, joinPresets, levels, mood, stand } from '../src/core/auto.ts';
+import { cast, dragged, near, turned, world } from '../src/core/mesh.ts';
 import { fromSource, LOCAL, toSource } from '../src/core/render.ts';
 import { CATEGORIES, LOOKS } from '../src/ui/presets.ts';
-import { blend, copy, empty, forget, get, isEdited, lamps, look, merge, paste, pendingAi, same, set, strength, usesDepth, withAi, withLamps } from '../src/core/recipe.ts';
+import { blend, copy, empty, forget, get, isEdited, lamps, look, merge, paste, pendingAi, rebind, same, set, strength, usesClean, usesDepth, usesSurface, withAi, withLamps } from '../src/core/recipe.ts';
 import type { Lamp, Mask, Recipe } from '../src/core/recipe.ts';
 
 const mask = (id: string, kind: 'sky' | 'brush', settings = {}): Mask => ({ id, name: id, visible: true, amount: 100, order: 0, settings, parts: [{ id: id + 'p', kind, mode: 'add', shape: {}, ...(kind === 'sky' ? { computedFor: 'old' } : {}) }] });
@@ -153,4 +155,36 @@ test('a light stands right behind what is pointed at', () => {
     assert.equal(Math.abs(behind(depth, null, [.47, .6]) - one) < 3, true); // the depth alone finds the same
     assert.ok(behind(map(() => 90), null, [.5, .5]) < at(90)); // nothing stands out
     const lit = (deep?: number) => usesDepth(set(empty(), withLamps([{ x: .5, y: .5, glow: 40, size: 30, hue: 0, sat: 0, rays: 0, length: 0, scene: 0, deep }]))); assert.deepEqual([lit(), lit(50)], [false, true]);
+});
+const map = (w: number, h: number, f: (x: number, y: number) => number) => ({ data: Uint8Array.from({ length: w * h }, (_, i) => f((i % w) / w, Math.floor(i / w) / h)), width: w, height: h, version: 'v' });
+test('a light by itself stands behind what is near and in front of what is behind it', () => {
+    const scene = map(200, 200, (x, y) => (Math.hypot(x - .5, y - .5) < .2 ? 200 : 40)), on = stand(scene, [.5, .5]), beside = stand(scene, [.1, .1]);
+    assert.ok(on < 200 / 2.55 - 2, `${on} is behind the subject`); assert.ok(beside >= 40 / 2.55 - 3 && beside < 70, `${beside} is by the wall`);
+});
+test('the ground is a plane that comes closer downwards, and a wall is none', () => {
+    const flat = map(120, 80, (_, y) => (y > .5 ? 200 : 40)), floor = ground(map(120, 80, (_, y) => 20 + y * 200), flat, 1.5);
+    assert.ok(floor && floor[1] > .5 && Math.abs(floor[0]) < .1, String(floor)); assert.equal(ground(map(120, 80, () => 120), map(120, 80, () => 200), 1.5), null);
+});
+test('noise is measured, and drawing without color is not taken for it', () => {
+    let seed = 7; const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647 - .5, W = 300, picture = (noise: number, grey: boolean) => { const data = new Uint8ClampedArray(W * W * 4); for (let i = 0; i < W * W; i++) { const all = rnd() * noise; for (let c = 0; c < 3; c++) data[i * 4 + c] = 110 + (grey ? all : rnd() * noise); data[i * 4 + 3] = 255; } return { data, width: W, height: W }; };
+    const clean = noiseOf(picture(0, false)), much = noiseOf(picture(60, false)), drawn = noiseOf(picture(60, true)); assert.ok(clean.light < .5 && much.light > 5 && much.color > 5, JSON.stringify([clean, much])); assert.ok(drawn.light < 2, JSON.stringify(drawn));
+});
+test('suggestions suit the scene, differ, and take care of noise', () => {
+    const data = new Uint8ClampedArray(64 * 64 * 4).fill(120), facts = (kinds: Kinds, noise: number, models = true) => ({ look: () => ({ data, width: 64, height: 64 }) as ImageData, kinds, light: { 'light.exposure': .4 }, noise: { light: noise, color: noise * 3 }, sky: .3, models });
+    const list = [0, 1, 2].map((n) => suggest(facts({ night: 1 }, 6), n)); assert.equal(new Set(list.map((s) => s.style)).size, 3); assert.ok(list.some((s) => (s.clip.settings['detail.ai'] as number) > 0)); assert.ok(list.every((s) => s.why.length && s.light['light.exposure'] !== undefined));
+    assert.ok(!suggest(facts({ landscape: 1 }, .3), 0).clip.settings['detail.ai']); assert.ok([0, 1, 2, 3].every((n) => !suggest(facts({ night: 1 }, 9, false), n).clip.settings['detail.ai']));
+    for (const scene of SCENES) assert.ok(ranked({ [scene]: 1 }).length >= 2, scene); assert.equal(new Set(STYLES.map((s) => s.id)).size, STYLES.length);
+});
+test('what was made for one photo stays with it', () => {
+    const lamp = { x: .5, y: .5, glow: 50, size: 40, rays: 0, length: 50, scene: 0, hue: 40, sat: 50, deep: -1, reflect: 40 } as unknown as Lamp, r = set(withAi(set(withLamps([lamp]) && { ...empty(), settings: withLamps([lamp]) }, { 'detail.ai': 80 }), new Set(['depth', 'surface', 'clean']), 'mine'), {});
+    assert.ok(usesDepth(r) && usesSurface(r) && usesClean(r)); assert.equal(pendingAi(r, 'mine').length, 0); assert.equal(pendingAi(r, 'other').length, 3);
+    assert.equal(get(rebind(r, empty()), 'fx.surface'), get(empty(), 'fx.surface')); assert.ok(!usesSurface(set(r, withLamps([{ ...lamp, reflect: 0 }]))));
+});
+test('the scene model tells a wet road from a dry one', () => { const w = wetness(new Uint8Array(512).fill(128)); assert.ok(w >= 0 && w <= 1); });
+test('rays land on what is in the way, and a drag in the turned view moves along what is seen', () => {
+    const depth = map(200, 150, (x, y) => (Math.hypot((x - .7) * 1.33, y - .5) < .15 ? 180 : 50)), m = world(depth, map(200, 150, () => 120), 4 / 3, (u, v) => [u, v]), rays = cast(m, [-.3, 0, .5], 300), hits = rays.filter((r) => r.hit);
+    assert.ok(hits.length > 90 && hits.length < 300, String(hits.length)); assert.ok(hits.filter((r) => Math.abs(r.to[2] - near(m, r.to[0], r.to[1])) < .03).length > hits.length * .9, 'they end on the surface'); assert.ok(hits.some((r) => r.on), 'something is thrown on');
+    const inside = cast(m, [.27, 0, .4], 100); assert.ok(inside.every((r) => r.out), 'a light behind the ball starts hidden');
+    const p: [number, number, number] = [.2, -.1, .7]; assert.deepEqual(turned(p, { yaw: 0, pitch: 0 }).slice(0, 2), [.2, -.1]);
+    for (const v of [{ yaw: 1.2, pitch: .3 }, { yaw: -.5, pitch: 1.1 }]) { const by = dragged(.1, -.05, v), a = turned(p, v), b = turned([p[0] + by[0], p[1] + by[1], p[2] + by[2]], v); assert.ok(Math.abs(b[0] - a[0] - .1) < 1e-9 && Math.abs(b[1] - a[1] + .05) < 1e-9 && Math.abs(b[2] - a[2]) < 1e-9); }
 });
