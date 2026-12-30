@@ -91,8 +91,10 @@ export function paint(strokes: Stroke[], aspect: number) {
 /** Asks a model on this computer about the photo in `r`. */
 export async function search(host: Host, r: Renderer, kind: AiKind, point: [number, number] | null, step: (part: number, text: string) => void, signal: AbortSignal, way = 0): Promise<Omit<Bitmap, 'version'>> {
     if (kind === 'surface') { // the ground reflects as much as it is wet
-        const wet = await host.wet!(await createImageBitmap(r.pixels(empty(), { max: 768 })), signal).catch(() => 0), found = await host.segment!(kind, await createImageBitmap(r.pixels(empty(), { max: 1536 })), null, step, signal);
-        return { ...found, data: found.data.map((v) => (v > 127 && v < 247 ? 128 + Math.round((v - 128) * (.4 + .6 * wet)) : v)) };
+        const wet = await host.wet!(await createImageBitmap(r.pixels(empty(), { max: 768 })), signal).catch(() => 0), seen = () => createImageBitmap(r.pixels(empty(), { max: 1536 })), found = await host.segment!(kind, await seen(), null, (part, text) => step(part * .5, text), signal);
+        // Surfaces and depth are seen roughly. The subject's own outline, kept beside them, says where it ends.
+        const cut = await host.segment!('subject', await seen(), null, (part, text) => step(.5 + part * .5, text), signal).catch((error) => { if (signal.aborted) throw error; return null; });
+        return { ...found, fine: cut?.data ?? new Uint8Array(found.data.length), data: found.data.map((v) => (v > 127 && v < 247 ? 128 + Math.round((v - 128) * (.4 + .6 * wet)) : v)) };
     }
     if (kind !== 'clean') return host.segment!(kind, await createImageBitmap(r.pixels(empty(), { max: 1536 })), point, step, signal, way);
     const { gain, ...picture } = r.forModel(); return { data: await host.denoise!(picture, step, signal), width: picture.width, height: picture.height, gain };

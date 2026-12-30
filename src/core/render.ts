@@ -2,7 +2,7 @@ import { CLEAN, COLORS, covered, DEPTH_MAP, get, lamps, lampSize, MAX_LAMPS, str
 import type { Shine } from './auto.ts';
 import type { Lamp, Mask, MaskPart, Recipe, Settings } from './recipe.ts';
 import { BLUR, CLEANED, DEVELOP, DRIFT, FINISH, INPUT, MASK, VERTEX, VIEW } from './shaders.ts';
-import { BOUNCE, BRIGHT, DEPTH, FOG, GLOW, HAZE, REFINE, REFLECT, SPREAD } from './fx.ts';
+import { BOUNCE, BRIGHT, DEPTH, FOG, GLOW, HAZE, REFINE, REFLECT, SHAPE, SLOPES, SPREAD, SURFACES } from './fx.ts';
 import { autoFocus, ground, lightsIn, stand } from './auto.ts';
 
 /** Local adjustments, in the order the shader reads them, with their slider range. */
@@ -283,23 +283,31 @@ export class Renderer {
         return texture;
     }
 
-    /** The depth map with its outlines on the photo's own; made once for a photo. */
-    private depthOf(bitmap: Shape) {
-        const id = DEPTH_MAP + ' fine', old = this.shapes.get(id), rough = this.shape(DEPTH_MAP, bitmap), s = this.source!, gl = this.gl; if (old?.version === bitmap.version) return old.texture;
+    /** The depth map with its outlines on the photo's own; made once for a photo. The subject's outline comes with the surfaces. */
+    private depthOf(bitmap: Shape, surface: Shape | null) {
+        const id = DEPTH_MAP + ' fine', old = this.shapes.get(id), rough = this.shape(DEPTH_MAP, bitmap), s = this.source!, gl = this.gl, cut = surface && this.cutOf(surface), version = bitmap.version + ' ' + (cut ? surface.version : ''); if (old?.version === version) return old.texture;
         if (old) gl.deleteTexture(old.texture);
-        const k = Math.min(1, 2048 / Math.max(s.width, s.height)), to = this.target(Math.max(1, Math.round(s.width * k)), Math.max(1, Math.round(s.height * k)), bitmap.fine ? gl.R16F : gl.R8), p = this.use('refine', REFINE);
-        p.bind(0, 'uImage', s.texture); p.bind(1, 'uDepth', rough); p.set({ uAspect: s.width / s.height }); p.draw(to); gl.deleteFramebuffer(to.frame);
-        this.shapes.set(id, { texture: to.texture, version: bitmap.version }); return to.texture;
+        const k = Math.min(1, 2048 / Math.max(s.width, s.height)), to = this.target(Math.max(1, Math.round(s.width * k)), Math.max(1, Math.round(s.height * k)), bitmap.fine ? gl.R16F : gl.R8), small = this.smaller(s), p = this.use('refine', REFINE);
+        p.bind(0, 'uImage', small.texture); p.bind(1, 'uDepth', rough); p.bind(2, 'uCut', cut ?? rough); p.set({ uAspect: s.width / s.height, uKnown: !!cut }); p.draw(to); gl.deleteFramebuffer(to.frame); this.free(small);
+        this.shapes.set(id, { texture: to.texture, version }); return to.texture;
+    }
+    /** The subject's outline that was found with the surfaces, or nothing when the photo has none. */
+    private cutOf(surface: Shape) { const { fine } = surface; if (!fine) return null; let inside = 0; for (let i = 0; i < fine.length; i += 7) if (fine[i] > 200) inside++; const part = inside * 7 / fine.length; return part < .002 || part > .9 ? null : this.shape(SURFACE + ' cut', { ...surface, data: fine, fine: undefined }); }
+
+    /** How surfaces reflect, as two channels: how much, and whether they lie flat. `map` is the fine depth. */
+    private surfaceOf(bitmap: Shape, map: WebGLTexture) {
+        const gl = this.gl, s = this.source!, old = this.shapes.get(SURFACE); if (old?.version === bitmap.version) return old.texture; if (old) gl.deleteTexture(old.texture);
+        const rough = this.texture(), { width, height } = bitmap, data = new Uint8Array(width * height * 2); for (let i = 0; i < width * height; i++) { const v = bitmap.data[i]; data[i * 2] = (v & 127) * 2; data[i * 2 + 1] = v > 127 ? 255 : 0; }
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, width, height, 0, gl.RG, gl.UNSIGNED_BYTE, data); const cut = this.cutOf(bitmap);
+        const k = Math.min(1, 2048 / Math.max(s.width, s.height)), to = this.target(Math.max(1, Math.round(s.width * k)), Math.max(1, Math.round(s.height * k)), gl.RG8), small = this.smaller(s), p = this.use('surfaces', SURFACES);
+        p.bind(0, 'uImage', small.texture); p.bind(1, 'uDepth', map); p.bind(2, 'uCut', cut ?? rough); p.bind(3, 'uFelt', rough); p.set({ uAspect: s.width / s.height, uKnown: !!cut }); p.draw(to); gl.deleteFramebuffer(to.frame); gl.deleteTexture(rough); this.free(small);
+        this.shapes.set(SURFACE, { texture: to.texture, version: bitmap.version }); return to.texture;
     }
 
-    /** How surfaces reflect, as two channels: how much, and whether they lie flat. */
-    private surfaceOf(bitmap: Shape) {
-        const gl = this.gl, old = this.shapes.get(SURFACE); if (old?.version === bitmap.version) return old.texture; if (old) gl.deleteTexture(old.texture);
-        // The model sees the photo small: soft borders hide where it is a little off.
-        const S = 512, texture = this.texture(); let data = new Float32Array(S * S * 2), other = new Float32Array(S * S * 2); const R = 4;
-        for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) { const v = bitmap.data[Math.floor((y + .5) / S * bitmap.height) * bitmap.width + Math.floor((x + .5) / S * bitmap.width)], i = (y * S + x) * 2; data[i] = (v & 127) * 2; data[i + 1] = v > 127 ? 255 : 0; }
-        for (const stride of [2, S * 2]) { for (let line = 0; line < S; line++) for (let c = 0; c < 2; c++) { const from = line * (stride === 2 ? S * 2 : 2) + c; let sum = 0; for (let i = -R; i < S; i++) { sum += (i + R < S ? data[from + (i + R) * stride] : 0) - (i - R - 1 >= 0 ? data[from + (i - R - 1) * stride] : 0); if (i >= 0) other[from + i * stride] = sum / (Math.min(S - 1, i + R) - Math.max(0, i - R) + 1); } } [data, other] = [other, data]; }
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, S, S, 0, gl.RG, gl.UNSIGNED_BYTE, Uint8Array.from(data)); this.shapes.set(SURFACE, { texture, version: bitmap.version }); return texture;
+    /** The slopes in the fine depth map; made once for a map. */
+    private slopesOf(map: WebGLTexture, { width, height }: Target) {
+        const id = DEPTH_MAP + ' slopes', old = this.shapes.get(id), version = `${this.shapes.get(DEPTH_MAP + ' fine')?.version} ${width}`; if (old?.version === version) return old.texture; if (old) this.gl.deleteTexture(old.texture);
+        const to = this.target(width, height), p = this.use('slopes', SLOPES); p.bind(0, 'uDepth', map); p.set({ uAspect: width / height }); p.draw(to); this.gl.deleteFramebuffer(to.frame); this.shapes.set(id, { texture: to.texture, version }); return to.texture;
     }
 
     private develop(recipe: Recipe, bitmaps: Bitmaps, overlay: string | null) {
@@ -364,7 +372,7 @@ export class Renderer {
         const key = JSON.stringify([size, this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth, !!surface]);
         if (key === this.madeKey && this.made) return this.made;
         this.free(this.made); this.made = undefined;
-        const map = depth ? this.depthOf(depth) : s.texture; let from = base;
+        const map = depth ? this.depthOf(depth, surface) : s.texture; let from = base;
         const next = (draw: (to: Target) => void) => { const to = this.target(width, height, gl.RGB10_A2); draw(to); if (from !== base) this.free(from); from = to; };
         if (near) next((to) => {
             const small = this.smaller(from), p = this.use('depth', DEPTH), focus = get(recipe, 'fx.focus') as number;
@@ -374,11 +382,12 @@ export class Renderer {
             p.draw(to); this.free(small);
         });
         if (mirrored.length) next((to) => {
-            const small = this.smaller(from), lies = ground(depth!, surface!, aspect), lit = this.target(width, height), felt = this.surfaceOf(surface!);
-            const world = (name: string, code: string) => { const p = this.use(name, code); p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map); p.bind(3, 'uSurface', felt); p.set({ uAspect: aspect, uTall: small.height, uFlat: !!lies, uGround: lies ?? [0, 0, 1] }); return p; }, p = world('reflect', REFLECT);
+            const small = this.smaller(from), lies = ground(depth!, surface!, aspect), lit = this.target(width, height), felt = this.surfaceOf(surface!, map), slopes = this.slopesOf(map, small), shape = this.target(small.width, small.height), f = this.use('shape', SHAPE);
+            f.bind(0, 'uSlopes', slopes); f.bind(1, 'uDepth', map); f.bind(2, 'uMip', small.texture); f.set({ uAspect: aspect, uTall: small.height }); f.draw(shape);
+            const world = (name: string, code: string) => { const p = this.use(name, code); p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map); p.bind(3, 'uSurface', felt); p.bind(6, 'uShape', shape.texture); p.set({ uAspect: aspect, uTall: small.height, uFlat: !!lies, uGround: lies ?? [0, 0, 1] }); return p; }, p = world('reflect', REFLECT);
             p.int('uLamps', mirrored.length); p.list('uLamp', 4, mirrored.flatMap((l) => [l.x, l.y, (covered(l) && l.deep! >= 0 ? l.deep! : stand(depth!, [l.x, l.y])) / 100, lampSize(l.size)])); p.list('uTone', 3, mirrored.flatMap(tone)); p.list('uHow', 2, mirrored.flatMap((l) => [strength(l.reflect!) * all * 4, (l.wet ?? 50) / 100]));
             p.draw(lit); const mean = this.mips(lit), copy = this.use('spread', SPREAD); copy.bind(0, 'uImage', lit.texture); copy.draw(mean); this.shrink(mean);
-            const b = world('bounce', BOUNCE); b.bind(4, 'uLight', lit.texture); b.bind(5, 'uSpread', mean.texture); b.draw(to); this.free(mean); this.free(lit); this.free(small);
+            const b = world('bounce', BOUNCE); b.bind(4, 'uLight', lit.texture); b.bind(5, 'uSpread', mean.texture); b.draw(to); this.free(mean); this.free(lit); this.free(shape); this.free(small);
         });
         if (misty) next((to) => {
             const small = this.smaller(from), mist = [v('mist') * all, v('mistFrom'), v('mistWarm')], own = this.ownLights(depth!), added = lights.filter((l) => l.glow > 0 || l.rays > 0 || l.scene > 0);

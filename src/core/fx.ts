@@ -12,15 +12,26 @@ vec3 warmth(float w){ return w>=0.?mix(vec3(1),vec3(1.25,.78,.36),w):mix(vec3(1)
  * Moves the outlines in a depth map onto those in the photo. The model sees the photo small, so leaves and
  * hair get a rim of what is behind them. Near an outline, the colors on both sides tell which one a point is of.
  */
-export const REFINE = HEAD + `uniform sampler2D uImage,uDepth; uniform float uAspect;
-vec3 look(vec2 p){ vec3 c=enc(texture(uImage,p).rgb); return min(c,1.5); }
+export const REFINE = HEAD + `uniform sampler2D uImage,uDepth,uCut; uniform float uAspect; uniform bool uKnown;
+vec3 look(vec2 p){ vec3 c=enc(textureLod(uImage,p,.7).rgb); return min(c,1.5); } // a little smaller, so that noise is no outline
 void main(){ float d=texture(uDepth,uv).r,low=d,high=d; vec2 r=vec2(.009/uAspect,.009);
  for(int i=0;i<16;i++){ float a=float(i)*2.39996323; float e=texture(uDepth,uv+vec2(cos(a),sin(a))*sqrt((float(i)+.5)/16.)*r).r; low=min(low,e); high=max(high,e); }
- if(high-low>.05){ float mid=(low+high)*.5,off=(high-low)*.2; vec4 N=vec4(0),F=vec4(0); vec2 D=vec2(0);
+ // A road or a wall seen from the side changes evenly. Only a jump is an outline.
+ float jump=0.; for(int i=0;i<8;i++){ float a=float(i)*.3927; vec2 q=vec2(cos(a),sin(a))*r*1.2; jump=max(jump,abs(texture(uDepth,uv+q).r+texture(uDepth,uv-q).r-2.*d)); } jump=smoothstep(.02+.02*d,.05+.06*d,jump);
+ if(high-low>.05&&jump>0.){ float mid=(low+high)*.5,off=(high-low)*.2; vec4 N=vec4(0),F=vec4(0); vec2 D=vec2(0);
   for(int i=0;i<96;i++){ float a=float(i)*2.39996323,k=sqrt((float(i)+.5)/96.); vec2 p=uv+vec2(cos(a),sin(a))*k*r*1.25; float e=texture(uDepth,p).r; vec4 c=vec4(look(p),1)*(1.-.5*k); if(e>mid+off){ N+=c; D.x+=e*c.a; } else if(e<mid-off){ F+=c; D.y+=e*c.a; } }
   if(N.a>1.&&F.a>1.){ D/=vec2(N.a,F.a); vec3 n=N.rgb/N.a,f=F.rgb/F.a,line=n-f; float apart=length(line),a=dot(look(uv)-f,line)/max(dot(line,line),1e-5),was=(d-D.y)/max(D.x-D.y,.01);
-   a=smoothstep(.2,.8,clamp(a,0.,1.)*.75+clamp(was,0.,1.)*.25); d=mix(d,mix(D.y,D.x,a),smoothstep(.05,.15,apart)); } }
+   a=smoothstep(.2,.8,clamp(a,0.,1.)*.75+clamp(was,0.,1.)*.25); d=mix(d,mix(D.y,D.x,a),smoothstep(.05,.15,apart)*jump); } }
+ // The outline of the subject is known better than its depth: inside it nothing is as far away as what is behind it.
+ if(uKnown){ float m=texture(uCut,uv).r; vec2 I=vec2(0),O=vec2(0),many=vec2(0); for(int i=0;i<40;i++){ float a=float(i)*2.39996323; vec2 p=uv+vec2(cos(a)/uAspect,sin(a))*sqrt((float(i)+.5)/40.)*.016; float e=texture(uDepth,p).r,c=texture(uCut,p).r; I+=vec2(e,1)*step(.85,c)*exp(e*24.-12.); O+=vec2(e,1)*step(c,.15)*exp(12.-e*24.); many+=vec2(step(.85,c),step(c,.15)); }
+  if(I.y>0.&&O.y>0.){ float inn=I.x/I.y,outt=O.x/O.y,gap=inn-outt; if(gap>.04){ float k=smoothstep(.04,.08,gap),inner=d<inn-gap*.12?inn:d,outer=d>outt+gap*.12?outt:d; k*=smoothstep(0.,4.,min(many.x,many.y)); d=mix(d,mix(outer,inner,smoothstep(.46,.54,m)),k); } } }
  o=vec4(d,0,0,1); }`;
+/** The map of surfaces, drawn along the photo's own edges: a point is what its likes around it are, in color, depth and subject. */
+export const SURFACES = HEAD + `uniform sampler2D uImage,uDepth,uCut,uFelt; uniform float uAspect; uniform bool uKnown;
+vec3 look(vec2 p){ return min(enc(textureLod(uImage,p,.7).rgb),1.); }
+void main(){ vec3 c=look(uv); float d=texture(uDepth,uv).r,m=uKnown?texture(uCut,uv).r:0.; vec2 s=vec2(0); float n=0.;
+ for(int i=0;i<72;i++){ float a=float(i)*2.39996323,k=sqrt((float(i)+.5)/72.); vec2 p=uv+vec2(cos(a)/uAspect,sin(a))*k*.022; vec3 e=look(p)-c; float w=exp(-dot(e,e)*55.-abs(texture(uDepth,p).r-d)*30.-k*k*1.5); if(uKnown) w*=1.-.98*abs(texture(uCut,p).r-m); w+=1e-5; s+=texture(uFelt,p).rg*w; n+=w; }
+ o=vec4(s/n,0,1); }`;
 
 /** What needs to know how far away things are: light on the scene and depth blur. uDepth is 1 up close, 0 far away. */
 export const DEPTH = HEAD + DISK + `uniform sampler2D uImage,uMip,uDepth; uniform vec3 uBlur; uniform vec3 uLamp[6]; uniform vec3 uTone[6]; uniform int uLamps; uniform float uAspect,uTall;
@@ -88,30 +99,51 @@ void main(){ vec3 c=dec(texture(uImage,uv).rgb); float d=texture(uDepth,uv).r,al
  o=vec4(enc(c)+(hash(gl_FragCoord.xy)-.5)/900.,1); }`;
 
 /**
+ * The slopes of things, and in blue how sure they are. Close to an outline the depth is a ramp between two things,
+ * whose slope is nobody's: there the picture bends, seen from opposite sides.
+ */
+export const SLOPES = HEAD + `uniform sampler2D uDepth; uniform float uAspect; float near(vec2 p){ return textureLod(uDepth,p,0.).r+.04; }
+/** The slope from the side that belongs to the same thing: across an outline the difference is large. */
+float slope(float back,float here,float on,float s){ float f=on-here,b=here-back,e=s*s*.25,wf=1./(e+f*f),wb=1./(e+b*b); wf*=wf; wb*=wb; return (f*wf+b*wb)/(wf+wb)/s; }
+void main(){ float D=near(uv),bend=0.; vec2 g=vec2(0),h=vec2(.0075/uAspect,0),v=vec2(0,.0075);
+ for(int i=1;i<=3;i++){ float k=float(i),s=.0075*k; g+=vec2(slope(near(uv-h*k),D,near(uv+h*k),s),slope(near(uv-v*k),D,near(uv+v*k),s))/3.; }
+ for(int i=0;i<16;i++){ float a=float(i)*.3927; vec2 q=vec2(cos(a)/uAspect,sin(a))*(i%2==0?.018:.01); bend=max(bend,abs(near(uv+q)+near(uv-q)-2.*D)); }
+ o=vec4(g,1.-smoothstep(.015+.03*D,.03+.08*D,bend),1); }`;
+/** Those slopes with the unsure ones taken from the same thing further in, and in blue how bright that thing is around here. */
+export const SHAPE = HEAD + `uniform sampler2D uSlopes,uDepth,uMip; uniform float uAspect,uTall;
+void main(){ vec3 own=texture(uSlopes,uv).rgb; float d=textureLod(uDepth,uv,0.).r,n=1e-4,m=1e-4,l=0.,lod=max(0.,log2(uTall*.004)),edge=0.,all=0.; vec2 g=vec2(0),out2=vec2(0);
+ for(int i=0;i<56;i++){ float a=float(i)*2.39996323,k=sqrt((float(i)+.5)/56.); vec2 p=uv+vec2(cos(a)/uAspect,sin(a))*k*k*.06; float apart=abs(textureLod(uDepth,p,0.).r-d),same=exp(-apart*apart*900.); vec3 e=textureLod(uSlopes,p,0.).rgb;
+  float w=same*e.b*exp(-k*k*3.); g+=e.rg*w; n+=w; w=same*(1.-smoothstep(.5,.75,k)); l+=dot(textureLod(uMip,p,lod).rgb,L)*w; m+=w;
+  if(k<.62){ float behind=smoothstep(.06,.14,d-textureLod(uDepth,p,0.).r); edge+=behind; all+=1.; out2+=vec2(cos(a),sin(a))*behind; } }
+ g=mix(g/n,own.rg,own.b*mix(.25,.7,smoothstep(.02,.15,l/m))); // in the dark the depth is a guess, and calmer is better; things are round: at their outline they turn away
+ float one=smoothstep(.35,.6,length(out2)/max(edge,.01)); edge*=one/max(all,1.); if(edge>.02) g-=normalize(out2+1e-5)*(d+.04)*2.2*smoothstep(.02,.5,edge);
+ o=vec4(g,l/m,d); }`;
+
+/**
  * The world as the depth map tells it. For a plane, one over the distance is linear across the picture, so its slope
  * there is the plane itself. uGround is the plane the ground lies in, where there is one.
  */
-const WORLD = `uniform sampler2D uImage,uMip,uDepth,uSurface; uniform float uAspect,uTall; uniform vec3 uGround; uniform bool uFlat;
+const WORLD = `uniform sampler2D uImage,uMip,uDepth,uSurface,uShape; uniform float uAspect,uTall; uniform vec3 uGround; uniform bool uFlat;
 const float B=.04; vec2 pic(vec2 p){ return (p-.5)*vec2(uAspect,1); } float near(vec2 p){ return textureLod(uDepth,p,0.).r+B; }
-/** The slope from the side that belongs to the same thing: across an outline the difference is large. */
-float slope(float back,float here,float on,float s){ float f=on-here,b=here-back,e=s*s*.25,wf=1./(e+f*f),wb=1./(e+b*b); wf*=wf; wb*=wb; return (f*wf+b*wb)/(wf+wb)/s; }
-struct Point { vec3 P,N,own; vec2 how; float lies; };
+/** The nearest value that belongs to this side of an outline. */
+vec3 around(vec2 p,float d){ vec2 at=p*vec2(textureSize(uShape,0))-.5; ivec2 i=ivec2(floor(at)),most=textureSize(uShape,0)-1; vec2 f=fract(at); vec3 s=vec3(0); float n=0.; for(int y=0;y<2;y++)for(int x=0;x<2;x++){ vec4 e=texelFetch(uShape,clamp(i+ivec2(x,y),ivec2(0),most),0); float w=(x==0?1.-f.x:f.x)*(y==0?1.-f.y:f.y)*exp(-abs(e.a-d)*60.)+1e-6; s+=e.rgb*w; n+=w; } return s/n; }
+struct Point { vec3 P,N,own; vec2 how; float lies,around; };
 /** The place of a point, the way it faces, and its own color without the light on it. */
-Point point(vec2 p,int rings){ Point a; a.how=textureLod(uSurface,p,0.).rg; float D=near(p),s=rings>1?.0075:.015; vec2 X=pic(p),h=vec2(s/uAspect,0),v=vec2(0,s),g=vec2(0);
- for(int i=1;i<=rings;i++){ float k=float(i); g+=vec2(slope(near(p-h*k),D,near(p+h*k),s*k),slope(near(p-v*k),D,near(p+v*k),s*k)); } g/=float(rings);
+Point point(vec2 p){ Point a; a.how=textureLod(uSurface,p,0.).rg; float D=near(p); vec2 X=pic(p); vec3 shape=around(p,D-B); vec2 g=shape.xy; a.around=shape.z;
  g*=min(1.,3./max(length(g),.001))*(1.-smoothstep(6.,14.,length(g)))*smoothstep(.07,.2,D); vec3 plane=vec3(g,D-dot(g,X)); // an outline has no slope, and far away the map is too coarse to tell
  float on=dot(uGround,vec3(X,1)); a.lies=uFlat?smoothstep(.3,.7,a.how.g)*(1.-smoothstep(.08,.16,abs(D-on))):0.; a.how.g=min(a.how.g,a.lies); // the floor of a boat is not the water
  if(a.lies>0.){ plane=mix(plane,uGround,a.lies); D=mix(D,max(on,B),a.lies); }
  a.P=vec3(X,1)/D; a.N=-normalize(plane); vec3 V=normalize(-a.P); if(dot(a.N,V)<.02) a.N=normalize(a.N+V*(.02-dot(a.N,V)));
- vec3 c=dec(textureLod(uImage,p,0.).rgb); float around=dot(textureLod(uMip,p,log2(uTall*.02)).rgb,L); a.own=clamp(c/(dec(vec3(around))+.06),0.,1.6); return a; }
+ // What is black in the photo still catches some light.
+ vec3 c=mix(dec(textureLod(uImage,p,0.).rgb),dec(textureLod(uMip,p,1.5).rgb),.4); a.own=clamp((c+.012)/(dec(vec3(a.around))+.06)+.05,0.,1.6); return a; }
 `;
 /**
  * The light of the lamps where it lands. From each point a ray goes to the lamp through the depth map, and what stands
  * in between casts a shadow, softer the larger the lamp and the further away the thing that casts it.
  */
 export const REFLECT = HEAD + WORLD + `uniform vec4 uLamp[6]; uniform vec3 uTone[6]; uniform vec2 uHow[6]; uniform int uLamps;
-void main(){ vec3 add=vec3(0); float shown=0.,whole=0.; ivec2 cell=ivec2(gl_FragCoord.xy)&3; float turn=(float((cell.x*5+cell.y*7+cell.x*cell.y*3)&15)+.5)/16.; Point a=point(uv,3); if(a.how.r+a.how.g>.01){ vec3 V=normalize(-a.P);
-  float l=dot(texture(uImage,uv).rgb,L),around=dot(textureLod(uMip,uv,log2(uTall*.02)).rgb,L),grain=clamp((l+.03)/(around+.03),.25,2.6);
+void main(){ vec3 add=vec3(0); float shown=0.,whole=0.; ivec2 cell=ivec2(gl_FragCoord.xy)&3; float turn=(float((cell.x*5+cell.y*7+cell.x*cell.y*3)&15)+.5)/16.; Point a=point(uv); if(a.how.r+a.how.g>.01){ vec3 V=normalize(-a.P);
+  float l=dot(mix(texture(uImage,uv).rgb,textureLod(uMip,uv,1.5).rgb,.4),L),grain=clamp((l+.06)/(a.around+.06),.78,2.6);
   for(int i=0;i<uLamps;i++){ vec4 lamp=uLamp[i]; float at=lamp.z+B,wet=uHow[i].y,shine=wet<.5?a.how.r*mix(1.,wet*2.,a.how.g):mix(a.how.r,min(.98,a.how.r*2.4+.08),(wet-.5)*2.*a.how.g);
    vec3 S=vec3(pic(lamp.xy),1)/at; float high=dot(a.N,S-a.P)*at; if(a.lies>.5&&high<.07) S+=a.N*(.07-high)/at; // it never lies in the ground
    vec3 to=S-a.P; float far=length(to); to/=far; float nl=dot(a.N,to); if(nl<=0.) continue;
@@ -128,11 +160,11 @@ void main(){ vec3 add=vec3(0); float shown=0.,whole=0.; ivec2 cell=ivec2(gl_Frag
 export const SPREAD = HEAD + `uniform sampler2D uImage; void main(){ vec4 c=textureLod(uImage,uv,0.); o=vec4(c.rgb*c.a,1); }`;
 /** That light once more, thrown on by what it landed on: a lit wall gives some of its color to what stands beside it. */
 export const BOUNCE = HEAD + WORLD + `uniform sampler2D uLight,uSpread;
-void main(){ vec3 c=dec(texture(uImage,uv).rgb),add=vec3(0); Point a=point(uv,3);
+void main(){ vec3 c=dec(texture(uImage,uv).rgb),add=vec3(0); Point a=point(uv);
  vec2 px=1./vec2(textureSize(uLight,0)); float seen=0.,sum0=0.,d=near(uv); for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){ vec2 p=uv+vec2(x,y)*px; float w=(x==-2||x==2?.5:1.)*(y==-2||y==2?.5:1.)*(1.-smoothstep(.01,.04,abs(near(p)-d))); seen+=textureLod(uLight,p,0.).a*w; sum0+=w; }
  add=texture(uLight,uv).rgb*seen/max(sum0,.001);
  if(a.how.r+a.how.g>.01){ vec3 sum=vec3(0); for(int i=0;i<20;i++){ float t=(float(i)+.5)/20.,w=float(i)*2.39996; vec2 p=uv+vec2(cos(w)/uAspect,sin(w))*(.02+.3*t); if(p.x<0.||p.y<0.||p.x>1.||p.y>1.) continue;
-   vec3 lit=textureLod(uSpread,p,log2(uTall*.03)).rgb; if(dot(lit,L)<.002) continue; Point b=point(p,1); vec3 to=b.P-a.P; float far=length(to); to/=max(far,1e-4); float s=far/length(a.P);
+   vec3 lit=textureLod(uSpread,p,log2(uTall*.03)).rgb; if(dot(lit,L)<.002) continue; Point b=point(p); vec3 to=b.P-a.P; float far=length(to); to/=max(far,1e-4); float s=far/length(a.P);
    sum+=min(lit,3.)*max(dot(a.N,to),0.)*max(dot(b.N,-to),0.)*t/(.06+s*s*3.); }
   add+=sum/20.*a.own*.5; }
  // Light joins like on film: it never clips, and lifts the dark parts most.
