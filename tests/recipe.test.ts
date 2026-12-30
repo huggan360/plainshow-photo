@@ -51,11 +51,11 @@ test('key order does not count as a change', () => assert.ok(same({ a: 1, b: [2]
 
 test('depth effects ask for a depth map, again after pasting', () => {
     const misty = set(empty(), { 'fx.mist': 40 });
-    assert.deepEqual(pendingAi(misty, 'v1').map((x) => x.kind), ['depth']);
-    const done = withAi(misty, new Set(['depth']), 'v1');
+    assert.deepEqual(pendingAi(misty, 'v1').map((x) => x.kind), ['depth', 'surface']);
+    const done = withAi(misty, new Set(['depth', 'surface']), 'v1');
     assert.equal(pendingAi(done, 'v1').length, 0);
     const pasted = paste(empty(), copy(done, ['fx']));
-    assert.equal(get(pasted, 'fx.mist'), 40); assert.equal(pendingAi(pasted, 'v2').length, 1);
+    assert.equal(get(pasted, 'fx.mist'), 40); assert.equal(pendingAi(pasted, 'v2').length, 2);
     assert.equal(pendingAi(set(empty(), { 'fx.bloom': 40 }), 'v1').length, 0);
 });
 test('a preset from before the Effects tab leaves those effects alone', () => {

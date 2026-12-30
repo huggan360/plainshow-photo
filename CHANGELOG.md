@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.9.1
+
+- **Water** shows lights as it does in the world: a streak of glints broken up by the ripples, in place of a smooth white spot. Clouds are mirrored in it too.
+- **Clouds** are built up from billows with a flat bottom, and drawn finer without grain. They get sharper still when you stop moving things, and follow hair and leaves in front without a dark rim.
+- **Fog** has a **Height**, so that it can lie over just a field, and a **Variation** that makes it thicker in some places than in others.
+- Light on dark woods and clothes keeps them dark instead of painting them flat.
+
 ## v0.9.0
 
 - **3D** is a tab of its own (D), with light sources, fog and clouds.

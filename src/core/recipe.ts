@@ -42,7 +42,7 @@ export const DEFAULTS: Readonly<Settings> = Object.freeze({
     'fx.stars': 0, 'fx.starsLength': 40, 'fx.starsPoints': 2, 'fx.starsAngle': 0,
     'fx.dream': 0, 'fx.dreamSize': 40, 'fx.leak': 0, 'fx.leakAngle': 0, 'fx.leakHue': 20,
     // A focus of -1 follows the nearest thing by the middle.
-    'fx.focusBlur': 0, 'fx.focus': -1, 'fx.focusRange': 25, 'fx.mist': 0, 'fx.mistLow': 35, 'fx.clouds': [], 'fx.mistFrom': 30, 'fx.mistWarm': 0,
+    'fx.focusBlur': 0, 'fx.focus': -1, 'fx.focusRange': 25, 'fx.mist': 0, 'fx.mistLow': 35, 'fx.mistVary': 25, 'fx.clouds': [], 'fx.mistFrom': 30, 'fx.mistWarm': 0,
     'retro.frame': 'none', 'frame.size': 100, 'frame.color': '', 'retro.dust': 0, 'retro.shift': 0, 'retro.lines': 0,
     'geometry.crop': [0, 0, 1, 1], 'geometry.angle': 0, 'geometry.turns': 0, 'geometry.flipX': false, 'geometry.flipY': false,
     'geometry.vertical': 0, 'geometry.horizontal': 0,
@@ -204,7 +204,7 @@ export const CLEAN = 'clean';
 export const usesClean = (recipe: Recipe) => (get(recipe, 'detail.ai') as number) > 0;
 /** How much each surface reflects, and in the upper half of the values, that it lies flat. */
 export const SURFACE = 'surface';
-export const usesSurface = (recipe: Recipe) => lamps(recipe).some((l) => !l.off && (l.reflect ?? 0) > 0);
+export const usesSurface = (recipe: Recipe) => (get(recipe, 'fx.mist') as number) > 0 || clouds(recipe).some((c) => !c.off && c.amount > 0) || lamps(recipe).some((l) => !l.off && (l.reflect ?? 0) > 0);
 /** What is made once for a photo and shared by all that uses it. `key` holds the version it was made for. */
 export const MADE = [{ id: DEPTH_MAP, kind: 'depth', key: 'fx.depth', uses: usesDepth }, { id: SURFACE, kind: 'surface', key: 'fx.surface', uses: usesSurface }, { id: CLEAN, kind: 'clean', key: 'detail.aiFor', uses: usesClean }] as const;
 

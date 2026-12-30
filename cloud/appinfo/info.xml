@@ -4,7 +4,7 @@
     <name>PlainShow Photo</name>
     <summary>Edit photos in PlainShow Cloud</summary>
     <description>Edits are kept beside each photo and shown on every device. Photos are developed in the browser or in PlainShow Photo, never on the server.</description>
-    <version>0.9.0</version>
+    <version>0.9.1</version>
     <licence>agpl</licence>
     <author>PlainShow</author>
     <namespace>PlainShowPhoto</namespace>

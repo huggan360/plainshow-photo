@@ -182,12 +182,12 @@ export function stand(depth: Map8, point: [number, number]): number {
 const planes = new WeakMap<Uint8Array, [number, number, number] | null>();
 /**
  * The plane the ground lies in, as REFLECT needs it: one over the distance is a*x + b*y + c, with x and y from the
- * middle of the picture in its heights. Null when there is little ground, or it does not lie flat.
+ * middle of the picture in its heights. Without a map of surfaces it is looked for low in the picture. Null when there is little ground, or it does not lie flat.
  */
-export function ground(depth: Map8, surface: Map8, aspect: number): [number, number, number] | null {
-    const had = planes.get(surface.data); if (had !== undefined) return had;
+export function ground(depth: Map8, surface: Map8 | null, aspect: number): [number, number, number] | null {
+    const about = (surface ?? depth).data, had = planes.get(about); if (had !== undefined) return had;
     const seen: number[][] = [], S = 96; for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-        const u = (x + .5) / S, v = (y + .5) / S, at = (m: Map8) => m.data[Math.floor(v * m.height) * m.width + Math.floor(u * m.width)]; if (at(surface) > 127) seen.push([(u - .5) * aspect, v - .5, at(depth) / 255 + .04]);
+        const u = (x + .5) / S, v = (y + .5) / S, at = (m: Map8) => m.data[Math.floor(v * m.height) * m.width + Math.floor(u * m.width)]; if (surface ? at(surface) > 127 : v > .55) seen.push([(u - .5) * aspect, v - .5, at(depth) / 255 + .04]);
     }
     let plane: [number, number, number] | null = null, used = seen;
     for (let turn = 0; turn < 4 && used.length > 150; turn++) {
@@ -198,7 +198,7 @@ export function ground(depth: Map8, surface: Map8, aspect: number): [number, num
     }
     // Ground comes closer towards the bottom of the picture.
     if (plane && (plane[1] < .15 || Math.abs(plane[0]) > plane[1] * 1.2 || used.length < seen.length * .5)) plane = null;
-    planes.set(surface.data, plane); return plane;
+    planes.set(about, plane); return plane;
 }
 
 /** Presets on two devices since they last met, joined: what either added stays, what either deleted goes. */

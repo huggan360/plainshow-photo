@@ -1,7 +1,7 @@
 import { CLEAN, clouds, COLORS, covered, DEPTH_MAP, get, lamps, lampSize, MAX_CLOUDS, MAX_LAMPS, opens, strength, SURFACE } from './recipe.ts';
 import { frameOf, KINDS } from './frames.ts';
 import type { Shine } from './auto.ts';
-import type { Lamp, Mask, MaskPart, Recipe, Settings } from './recipe.ts';
+import type { Cloud, Lamp, Mask, MaskPart, Recipe, Settings } from './recipe.ts';
 import { BLUR, CLEANED, DEVELOP, DRIFT, FINISH, INPUT, MASK, VERTEX, VIEW } from './shaders.ts';
 import { BLOCK, vapour } from './vapour.ts';
 import { AIR, BOUNCE, BRIGHT, DEPTH, CLOUD, FOG, GATHER, GLOW, HAZE, OVERCAST, PATHS, REFINE, REFLECT, SHAPE, SLOPES, SPREAD, SURFACES } from './fx.ts';
@@ -108,7 +108,13 @@ export function curveTable(points: number[][], size = 1024): Float32Array {
 /** Enough light paths to look finished on the screen. */
 const PATHS_SHOWN = 256;
 /** Mist, from quick to fine: its longest side, steps through it, and steps from there to each light. */
-const CLOUD_LEVELS = [[480, 14], [800, 24], [1500, 44]] as const;
+const CLOUD_LEVELS = [[560, 16], [1000, 28], [2000, 48]] as const;
+/** The balls a cloud is heaped up from, always the same for the same shape. */
+function heap(c: Cloud): number[] {
+    let n = Math.floor(c.seed * 977) + 1; const random = () => { n = Math.imul(n ^ (n >>> 15), 2246822507) ^ Math.imul(n ^ (n >>> 13), 3266489909); return ((n ^= n >>> 16) >>> 0) / 4294967296; }, wide = halfWidth(c);
+    return Array.from({ length: 8 }, (_, i) => { const x = (i / 7 * 2 - 1) * wide, r = .15 + .25 * (1 - (x / wide) ** 2) * (.5 + .8 * random()) + .07 * random(); return [x + (random() - .5) * .25, .24 - r * .7 - (i % 2) * .1 * random(), (random() - .5) * .5, r]; }).flat();
+}
+const halfWidth = (c: Cloud) => .2 + 2 * c.wide / 100;
 const FOG_LEVELS = [[420, 12, 10], [720, 18, 14], [1200, 32, 24]] as const;
 
 export class Renderer {
@@ -380,7 +386,8 @@ export class Renderer {
         if (all <= 0 || (!near && !misty && !sky.length && !glow && !mirrored.length)) { this.free(this.made); this.made = undefined; this.madeKey = ''; return base; }
         // Half the size is four times as fast, and looks the same when no more than that is shown.
         const size = shown <= .5 ? .5 : 1, width = Math.round(s.width * size), height = Math.round(s.height * size);
-        const key = JSON.stringify([size, this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth, !!surface, this.batch, this.paths?.n ?? 0]);
+        const calm = JSON.stringify([size, this.developKey, recipe.settings]), fine = (misty || sky.length > 0) && this.calm === calm; if (this.live) this.now = misty || sky.length ? calm : '';
+        const key = JSON.stringify([size, fine, this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth, !!surface, this.batch, this.paths?.n ?? 0]);
         if (key === this.madeKey && this.made) return this.made;
         if (this.paths && (!mirrored.length || !this.traces)) this.forget();
         this.free(this.made); this.made = undefined;
@@ -417,21 +424,21 @@ export class Renderer {
             p.list('uTone', 3, [...added.flatMap(tone), ...own.flatMap(() => [1, 1, 1])]); p.list('uHow', 3, [...added.flatMap((l) => [strength(Math.max(l.glow, l.rays, l.scene)) * 5, 0, 0]), ...own.flatMap((l) => [l.power * (l.sky ? 1.3 : 4.5), l.sky ? 1 : 0, 1])]);
         };
         if (misty) next((to) => {
-            const small = this.smaller(from), flat = (surface && ground(depth!, surface, aspect)) ?? [0, 1.6, .04];
+            const small = this.smaller(from), flat = ground(depth!, surface, aspect) ?? ground(depth!, null, aspect) ?? [0, 1.6, .04];
             const draw = (level: number) => {
                 const [long, steps, shadow] = FOG_LEVELS[level], k = Math.min(1, long / Math.max(width, height)), fog = this.target(Math.max(8, Math.round(width * k)), Math.max(8, Math.round(height * k))), p = this.use('fog', FOG);
-                p.bind(0, 'uMip', small.texture); p.bind(1, 'uDepth', map); p.set({ uTall: small.height, uGround: flat, uLow: v('mistLow') }); p.int('uSteps', steps); p.int('uShadow', shadow); shine(p);
+                p.bind(0, 'uMip', small.texture); p.bind(1, 'uDepth', map); p.set({ uTall: small.height, uGround: flat, uHigh: 1 - v('mistLow'), uVary: v('mistVary') }); p.int('uSteps', steps); p.int('uShadow', shadow); shine(p);
                 p.draw(fog); return fog;
             };
             // How fine the mist can be while editing depends on the graphics card, so it is timed once. The first drawing only gets it ready.
             if (this.power < 0) { const px = new Float32Array(4), time = () => { const start = performance.now(), t = draw(0); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, px); this.free(t); return performance.now() - start; }; time(); const ms = Math.min(time(), time()); this.power = ms < 5 ? 2 : ms < 22 ? 1 : 0; }
-            const fog = draw(Math.min(2, this.power + (size === 1 ? 1 : 0))), p = this.use('haze', HAZE);
+            const fog = draw(Math.min(2, this.power + (size === 1 || fine ? 1 : 0))), p = this.use('haze', HAZE);
             p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map); p.bind(3, 'uFog', fog.texture); p.set({ uMist: mist, uAspect: aspect, uTall: small.height }); p.draw(to); this.free(fog); this.free(small);
         });
         if (sky.length) next((to) => {
-            const small = this.smaller(from), [long, steps] = CLOUD_LEVELS[Math.min(2, Math.max(0, this.power < 0 ? 1 : this.power) + (size === 1 ? 1 : 0))], k = Math.min(1, long / Math.max(width, height)), layer = this.target(Math.max(8, Math.round(width * k)), Math.max(8, Math.round(height * k))), p = this.use('cloud', CLOUD);
-            p.bind(0, 'uMip', small.texture); p.bind(1, 'uDepth', map); p.set({ uTall: small.height }); p.int('uSteps', steps); p.int('uClouds', sky.length); shine(p);
-            p.list('uCloud', 4, sky.flatMap((c) => [c.x, c.y, c.deep / 100, .04 + .7 * (c.size / 100) ** 1.3])); p.list('uPuff', 4, sky.flatMap((c) => [(c.amount / 100) ** 1.5 * all * 1.6, .7 + 2.3 * c.wide / 100, c.seed, 0])); p.draw(layer);
+            const small = this.smaller(from), [long, steps] = CLOUD_LEVELS[Math.min(2, Math.max(0, this.power) + (size === 1 || fine ? 1 : 0))], flat = surface && ground(depth!, surface, aspect), felt = flat ? this.surfaceOf(surface!, map) : this.plain(), k = Math.min(1, long / Math.max(width, height)), layer = this.target(Math.max(8, Math.round(width * k)), Math.max(8, Math.round(height * k))), p = this.use('cloud', CLOUD);
+            p.bind(0, 'uMip', small.texture); p.bind(1, 'uDepth', map); p.bind(2, 'uSurface', felt); p.set({ uTall: small.height, uFlat: !!flat, uGround: flat ?? [0, 1.6, .04] }); p.int('uSteps', steps); p.int('uClouds', sky.length); shine(p);
+            p.list('uCloud', 4, sky.flatMap((c) => [c.x, c.y, c.deep / 100, .04 + .7 * (c.size / 100) ** 1.3])); p.list('uBall', 4, sky.flatMap(heap)); p.list('uPuff', 4, sky.flatMap((c) => [(c.amount / 100) ** 1.5 * all * 1.6, halfWidth(c), c.seed, 0])); p.draw(layer);
             const m = this.use('overcast', OVERCAST); m.bind(0, 'uImage', from.texture); m.bind(1, 'uDepth', map); m.bind(2, 'uSky', layer.texture); m.draw(to); this.free(layer); this.free(small);
         });
         if (glow) next((to) => {
@@ -458,10 +465,12 @@ export class Renderer {
     }
     /** Whether the graphics card is one that light paths are traced on. */
     get traces() { if (this.canTrace === undefined) { const gl = this.gl, info = gl.getExtension('WEBGL_debug_renderer_info'), name = info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) : ''; let wanted = ''; try { wanted = localStorage.getItem('photo.trace') ?? ''; } catch { /* not kept here */ } this.canTrace = wanted ? wanted === '1' : /nvidia|geforce|quadro/i.test(name) && !!gl.getExtension('EXT_color_buffer_float'); } return this.canTrace; }
-    private canTrace?: boolean; private batch = 0; private pace = 1; private last = 0; private live = false; /** How far the tracing has come. */ get traced() { return this.paths?.n ?? 0; } private paths?: { key: string; n: number; sum: Target; spare: Target };
+    private canTrace?: boolean; private calm = ''; private now = ''; private batch = 0; private pace = 1; private last = 0; private live = false; /** How far the tracing has come. */ get traced() { return this.paths?.n ?? 0; } private paths?: { key: string; n: number; sum: Target; spare: Target };
     private forget() { if (this.paths) { this.free(this.paths.sum); this.free(this.paths.spare); this.paths = undefined; } }
     /** Draws again with some more light paths. False when there are enough, or nothing to trace. */
     refine(recipe: Recipe, options: Parameters<Renderer['render']>[1] = {}): boolean {
+        // Fog and clouds get finer once nothing changes.
+        if (this.now && this.calm !== this.now) { this.calm = this.now; this.render(recipe, options); return true; }
         if (!this.traces || !this.source || !lamps(recipe).some((l) => !l.off && (l.scene > 0 || (l.reflect ?? 0) > 0)) || (this.paths?.n ?? 0) >= PATHS_SHOWN) return false;
         const now = performance.now(), took = now - this.last; this.last = now; this.pace = Math.min(8, Math.max(1, took < 24 ? this.pace * 2 : took > 60 ? this.pace / 2 : this.pace)); this.batch = Math.round(this.pace); try { this.render(recipe, options); } finally { this.batch = 0; } return !!this.paths && this.paths.n < PATHS_SHOWN;
     }
