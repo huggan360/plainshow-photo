@@ -106,8 +106,8 @@ test('a place in the original is found again after crop, turn and tilt', () => {
     const r = set(empty(), { 'geometry.crop': [.1, .2, .6, .5], 'geometry.angle': 7, 'geometry.turns': 1, 'geometry.flipX': true, 'geometry.vertical': 20, 'lens.distortion': 15 });
     for (const [u, v] of [[.3, .6], [.9, .1]]) { const back = fromSource(r, 300, 200, ...toSource(r, 300, 200, u, v)); assert.ok(Math.hypot(back[0] - u, back[1] - v) < 1e-4, back.join()); }
 });
-test('a place is found again inside a frame, and the frame keeps the whole width', () => {
-    for (const frame of ['film', 'instant', 'rounded', 'white']) { const r = set(empty(), { 'retro.frame': frame, 'geometry.crop': [.1, .1, .5, .8] }); for (const [u, v] of [[.3, .6], [.8, .2]]) { const back = fromSource(r, 300, 200, ...toSource(r, 300, 200, u, v)); assert.ok(Math.hypot(back[0] - u, back[1] - v) < 1e-4, frame + back.join()); } }
+test('a place is found again inside a frame, and the frame keeps the whole width', async () => {
+    for (const frame of (await import('../src/core/frames.ts')).FRAMES.map((f) => f.id)) { const r = set(empty(), { 'retro.frame': frame, 'geometry.crop': [.1, .1, .5, .8] }); for (const [u, v] of [[.3, .6], [.8, .2]]) { const back = fromSource(r, 300, 200, ...toSource(r, 300, 200, u, v)); assert.ok(Math.hypot(back[0] - u, back[1] - v) < 1e-4, frame + back.join()); } }
     const [left] = toSource(set(empty(), { 'retro.frame': 'instant' }), 1500, 1000, .03, .4), [right] = toSource(set(empty(), { 'retro.frame': 'instant' }), 1500, 1000, .97, .4); assert.ok(Math.abs(left) < .001 && Math.abs(right - 1) < .001, [left, right].join());
 });
 test('a preset can be made weaker and stronger', () => {

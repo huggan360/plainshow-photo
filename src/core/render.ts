@@ -1,4 +1,5 @@
 import { CLEAN, COLORS, covered, DEPTH_MAP, get, lamps, lampSize, MAX_LAMPS, strength, SURFACE } from './recipe.ts';
+import { frameOf, KINDS } from './frames.ts';
 import type { Shine } from './auto.ts';
 import type { Lamp, Mask, MaskPart, Recipe, Settings } from './recipe.ts';
 import { BLUR, CLEANED, DEVELOP, DRIFT, FINISH, INPUT, MASK, VERTEX, VIEW } from './shaders.ts';
@@ -47,11 +48,11 @@ export function outputSize(recipe: Recipe, width: number, height: number): [numb
     return [Math.max(1, Math.round(w * crop[2])), Math.max(1, Math.round(h * crop[3]))];
 }
 
-/** The frames, with how wide each side is (left, top, right, bottom) in parts of the short side. */
-const FRAMES: Record<string, [number, number, number, number]> = { film: [.028, .028, .028, .028], instant: [.045, .045, .045, .17], rounded: [.035, .035, .035, .035], white: [.03, .03, .03, .03] };
+/** How wide each side of the chosen frame is. */
+const sidesOf = (recipe: Recipe) => { const f = frameOf(get(recipe, 'retro.frame')), k = num(recipe, 'frame.size') / 100; return f?.sides.map((m) => m * k); };
 /** The picture is made smaller to fit inside its frame: the middle of the opening, and how much smaller. */
 function framing(recipe: Recipe, w: number, h: number): [number, number, number] {
-    const m = FRAMES[get(recipe, 'retro.frame') as string]; if (!m) return [.5, .5, 1];
+    const m = sidesOf(recipe); if (!m) return [.5, .5, 1];
     const unit = Math.min(w, h), x = m[0] * unit / w, y = m[1] * unit / h, wide = 1 - x - m[2] * unit / w, tall = 1 - y - m[3] * unit / h;
     return [x + wide / 2, y + tall / 2, Math.max(wide, tall)];
 }
@@ -314,7 +315,7 @@ export class Renderer {
         const gl = this.gl, s = this.source!;
         const masks = Object.values(recipe.masks).filter((m) => m.visible || m.id === overlay).sort((a, b) => a.order - b.order).slice(0, MAX_MASKS);
         this.drawMasks(masks, bitmaps);
-        const settings: Settings = Object.fromEntries(Object.entries(recipe.settings).filter(([key]) => !/^(geometry|effects|blur|fx|lens\.(dist|vig)|detail\.(sharpen|radius|masking))/.test(key)));
+        const settings: Settings = Object.fromEntries(Object.entries(recipe.settings).filter(([key]) => !/^(geometry|effects|blur|fx|frame|retro|lens\.(dist|vig)|detail\.(sharpen|radius|masking))/.test(key)));
         const ai = num(recipe, 'detail.ai') / 100, made = get(recipe, 'detail.aiFor') as string, found = ai > 0 && made ? bitmaps({ id: CLEAN, kind: 'subject', mode: 'add', shape: {}, computedFor: made }) : null, clean = found?.version === made ? found : null;
         const key = JSON.stringify([settings, !!clean, masks.map((m) => [m.id, m.visible, m.amount, m.settings]), overlay]);
         if (key === this.developKey && this.developed) return;
@@ -422,13 +423,15 @@ export class Renderer {
     private finish(recipe: Recipe, { bitmaps = () => null, overlay = null, uncropped = false }: { bitmaps?: Bitmaps; overlay?: string | null; uncropped?: boolean }, to: { frame: WebGLFramebuffer | null; width: number; height: number }) {
         if (!this.source) return;
         this.develop(recipe, bitmaps, overlay);
-        const s = this.source, v = (k: string) => num(recipe, k), k = Math.max(s.width, s.height) / 6000, frame = get(recipe, 'geometry.crop') as number[], full = orientedSize(recipe, s.width, s.height), picture = overlay && overlay !== 'marked' ? this.developed! : this.effects(recipe, bitmaps, Math.max(to.width / full[0], to.height / full[1]) / (uncropped ? 1 : Math.max(frame[2], frame[3]))), blur = !uncropped && v('blur.amount') > 0;
-        if (blur) { const key = this.developKey + '|' + (picture === this.developed ? '' : this.madeKey); if (!this.mip || this.mipKey !== key) { this.free(this.mip); this.mip = this.smaller(picture); this.mipKey = key; } }
+        const s = this.source, v = (k: string) => num(recipe, k), k = Math.max(s.width, s.height) / 6000, frame = get(recipe, 'geometry.crop') as number[], full = orientedSize(recipe, s.width, s.height), picture = overlay && overlay !== 'marked' ? this.developed! : this.effects(recipe, bitmaps, Math.max(to.width / full[0], to.height / full[1]) / (uncropped ? 1 : Math.max(frame[2], frame[3]))), blur = !uncropped && v('blur.amount') > 0, edge = uncropped ? undefined : frameOf(get(recipe, 'retro.frame')), soft = blur || edge?.kind === 'blurred' || edge?.kind === 'color';
+        if (soft) { const key = this.developKey + '|' + (picture === this.developed ? '' : this.madeKey); if (!this.mip || this.mipKey !== key) { this.free(this.mip); this.mip = this.smaller(picture); this.mipKey = key; } }
         const p = this.use('finish', FINISH), at = (name: string) => [...get(recipe, name + '.center') as number[], v(name + '.shape') / 100];
-        p.bind(0, 'uImage', picture.texture); p.bind(1, 'uMip', blur ? this.mip!.texture : picture.texture); p.int('uBlurKind', Math.max(0, BLURS.indexOf(get(recipe, 'blur.type') as never)));
-        p.set({ uVigAt: at('effects'), uBlur: [blur ? v('blur.amount') / 100 : 0, v('blur.midpoint') / 100, v('blur.feather') / 100], uBlurAt: at('blur'), uBlurAngle: v('blur.angle') * Math.PI / 180, uTall: blur ? this.mip!.height : 1,
+        p.bind(0, 'uImage', picture.texture); p.bind(1, 'uMip', soft ? this.mip!.texture : picture.texture); p.int('uBlurKind', Math.max(0, BLURS.indexOf(get(recipe, 'blur.type') as never)));
+        p.set({ uVigAt: at('effects'), uBlur: [blur ? v('blur.amount') / 100 : 0, v('blur.midpoint') / 100, v('blur.feather') / 100], uBlurAt: at('blur'), uBlurAngle: v('blur.angle') * Math.PI / 180, uTall: soft ? this.mip!.height : 1,
             uLeak: [uncropped || overlay ? 0 : v('fx.leak') * v('fx.amount') / 10000, v('fx.leakAngle') * Math.PI / 180, v('fx.leakHue') / 360] }); p.int('uTurns', v('geometry.turns'));
-        p.set({ uRetro: uncropped || overlay ? [0, 0, 0] : [v('retro.dust') / 100, v('retro.shift') / 100, v('retro.lines') / 100] }); const edge = uncropped ? 'none' : get(recipe, 'retro.frame') as string; p.int('uFrame', 1 + Object.keys(FRAMES).indexOf(edge)); p.set({ uMargin: FRAMES[edge] ?? [0, 0, 0, 0], uFit: uncropped ? [.5, .5, 1] : framing(recipe, to.width, to.height) });
+        p.set({ uRetro: uncropped || overlay ? [0, 0, 0] : [v('retro.dust') / 100, v('retro.shift') / 100, v('retro.lines') / 100] }); p.int('uFrame', edge ? 1 + KINDS.indexOf(edge.kind) : 0); const paint = get(recipe, 'frame.color') as string;
+        if (edge) p.set({ uPaper: /^#[0-9a-f]{6}$/i.test(paint) ? [1, 3, 5].map((i) => parseInt(paint.slice(i, i + 2), 16) / 255) : edge.paper, uInk: edge.ink, uEdge: [edge.round, edge.ragged, edge.shade, edge.grain], uRule: edge.lines, uOval: edge.oval ? 1 : 0 });
+        p.set({ uMargin: edge ? sidesOf(recipe)! : [0, 0, 0, 0], uFit: uncropped ? [.5, .5, 1] : framing(recipe, to.width, to.height) });
         p.set({ uCrop: uncropped ? [0, 0, 1, 1] : get(recipe, 'geometry.crop') as number[], uSize: orientedSize(recipe, s.width, s.height), uAngle: v('geometry.angle') * Math.PI / 180, uPersp: [v('geometry.horizontal') / 200, v('geometry.vertical') / 200],
             uFlipXY: [get(recipe, 'geometry.flipX') ? -1 : 1, get(recipe, 'geometry.flipY') ? -1 : 1], uDistort: v('lens.distortion') / 500, uLensV: v('lens.vignette') / 100, uPx: [1 / s.width, 1 / s.height],
             uSharp: [v('detail.sharpen') / 100 * Math.min(1, .35 + k), v('detail.radius'), v('detail.masking') / 100], uVig: uncropped ? [0, 0, 1] : [v('effects.vignette') / 100, v('effects.midpoint') / 100, v('effects.feather') / 100], uGrain: [v('effects.grain') / 100, 1 + v('effects.grainSize') / 25], uOut: [to.width, to.height] });

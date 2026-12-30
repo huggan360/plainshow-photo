@@ -5,7 +5,10 @@
 - **Mist** is a volume of its own now. It drifts in banks, lies thicker along the ground and stands between things at different distances.
 - The lights in the photo light it up by themselves: street lamps, signs, windows, the moon and the sun, each in its own color. What stands in between throws shadows through the mist. Your own light sources do the same.
 - What is far into the mist gets softer, while hair and leaves in front stay sharp.
-- The sliders are the same. How fine the mist is drawn while you edit follows the graphics card, and a saved photo gets it finer.
+- Reflections and light on things follow their real outlines. The subject is cut out by the same model as for masks, and surfaces follow the photo's own edges, so light no longer leaves a rim around people or spots on dark streets.
+- **Frames** is a tab of its own (T), with 64 frames in eight categories shown on your photo: mats, wood, metal, film, instant photos, torn paper, brush strokes, blurred edges and more. Each can be made wider or narrower, and most can have any color.
+- Removing noise shows its progress in the corner only, and you can go on editing meanwhile. The progress on the photo no longer flashes by when something is already found.
+- The sliders for mist are the same. How fine the mist is drawn while you edit follows the graphics card, and a saved photo gets it finer.
 
 ## v0.7.0
 

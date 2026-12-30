@@ -8,6 +8,6 @@ await until('open', () => q('.pe-picture')?.style.visibility === 'visible', 5000
 ----
 await open1('Denoise'); await slide('Exposure', 1.5); await wait(400); return 'noisy';
 ----
-text('.ps-btn', 'Denoise with AI').click(); const t = performance.now(); await until('a job', () => document.body.textContent.includes('Removing the noise')); await until('done', () => !document.body.textContent.includes('Removing the noise'), 50000); const ms = performance.now() - t; await wait(500); return Math.round(ms) + ' ms';
+text('.ps-btn', 'Denoise with AI').click(); const t = performance.now(); await until('a job', () => document.body.textContent.includes('Removing the noise')); if (q('.pe-work')) throw Error('covers the photo'); await until('done', () => !document.body.textContent.includes('Removing the noise'), 50000); const ms = performance.now() - t; await wait(500); return Math.round(ms) + ' ms';
 ----
-await slide('AI strength', 40); await wait(300); await slide('AI strength', 100); await wait(300); key('z', { ctrlKey: true }); key('z', { ctrlKey: true }); await wait(300); if (!text('.ps-btn', 'Turn off AI denoise')) throw Error('undone too far'); return 'strength and undo';
+await slide('AI strength', 40); await wait(300); await slide('AI strength', 100); await wait(300); key('z', { ctrlKey: true }); key('z', { ctrlKey: true }); await wait(300); if (text('.ps-btn', 'Denoise with AI').getAttribute('aria-pressed') !== 'true') throw Error('undone too far'); return 'strength and undo';

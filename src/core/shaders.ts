@@ -90,7 +90,7 @@ void main(){ vec2 at=uv; vec4 a=uSet[0],b=uSet[1],d=uSet[2],e=vec4(uVibrance,0,0
  c=clamp(c,0.,1.); if(uOverlay>=0) c=mix(c,vec3(.95,.2,.12),shown*.55); o=vec4(c,1); }`;
 
 /** Crop, straighten, perspective and lens, then sharpening, vignettes, light leak and grain at the output size. */
-export const FINISH = HEAD + `uniform sampler2D uImage; uniform vec4 uCrop; uniform vec2 uSize,uPersp,uFlipXY,uPx; uniform float uAngle,uDistort,uLensV; uniform int uTurns; uniform vec3 uSharp; uniform vec3 uVig,uBlur,uLeak; uniform vec3 uVigAt,uBlurAt; uniform int uBlurKind; uniform float uBlurAngle,uTall; uniform sampler2D uMip; uniform vec2 uGrain; uniform vec2 uOut; uniform vec3 uRetro,uFit; uniform vec4 uMargin; uniform int uFrame;
+export const FINISH = HEAD + `uniform sampler2D uImage; uniform vec4 uCrop; uniform vec2 uSize,uPersp,uFlipXY,uPx; uniform float uAngle,uDistort,uLensV; uniform int uTurns; uniform vec3 uSharp; uniform vec3 uVig,uBlur,uLeak; uniform vec3 uVigAt,uBlurAt; uniform int uBlurKind; uniform float uBlurAngle,uTall; uniform sampler2D uMip; uniform vec2 uGrain; uniform vec2 uOut; uniform vec3 uRetro,uFit; uniform vec4 uMargin,uEdge,uRule; uniform vec3 uPaper,uInk; uniform float uOval; uniform int uFrame;
 vec2 pic; // the place in the picture, which is a bit smaller than all of it inside a frame
 float hash(vec2 p){ vec3 q=fract(vec3(p.xyx)*.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
 float noise(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+1.),f.x),f.y)*2.-1.; }
@@ -99,21 +99,44 @@ float edge(vec3 at,vec2 range){ vec2 q=(pic-at.xy)*2.,k=mix(vec2(1),uOut/min(uOu
 vec2 place(vec2 at,out float r){ vec2 d=(uCrop.xy+at*uCrop.zw-.5)*uSize; float cs=cos(uAngle),sn=sin(uAngle); d=vec2(cs*d.x+sn*d.y,-sn*d.x+cs*d.y);
  d/=max(.1,1.+uPersp.x*d.x/uSize.x+uPersp.y*d.y/uSize.y); r=dot(d,d)/dot(uSize,uSize)*4.; d*=1.+uDistort*r;
  vec2 p=(d/uSize)*uFlipXY; if(uTurns==1)p=vec2(p.y,-p.x); else if(uTurns==2)p=-p; else if(uTurns==3)p=vec2(-p.y,p.x); return p+.5; }
-vec3 soft(vec2 q,float lod){ float r; return textureLod(uMip,place(q,r),lod).rgb; }
+vec3 soften(vec2 q,float lod){ float r; return textureLod(uMip,place(q,r),lod).rgb; }
 vec3 blurred(float v){ vec2 one=vec2(uOut.y/uOut.x,1); float size=v*.07,n=0.; vec3 s=vec3(0); float tall=uTall*uCrop.w; vec2 mid=uBlurAt.xy,off=(pic-mid)/one;
  float line=uBlurKind==2?length(off)*v*.35:uBlurKind==3?length(off)*v*.5:size*2.; float lod=uBlurKind<2?max(0.,log2(size*tall/5.)):max(0.,log2(line*tall/40.));
  for(int i=0;i<56;i++){ float f=(float(i)+.5)/56.,w=1.; vec2 q; if(uBlurKind<2){ float a=float(i)*2.39996323,k=sqrt(f); q=pic+vec2(cos(a),sin(a))*k*size*one; if(uBlurKind==0) w=exp(-k*k*2.5); }
   else if(uBlurKind==2) q=mid+(pic-mid)*(1.-(f-.5)*v*.35); else if(uBlurKind==3){ float a=(f-.5)*v*.5; q=mid+vec2(cos(a)*off.x-sin(a)*off.y,sin(a)*off.x+cos(a)*off.y)*one; } else q=pic+vec2(cos(uBlurAngle),sin(uBlurAngle))*(f-.5)*size*2.*one;
-  q=clamp(q,0.,1.); vec3 t=soft(q,lod); if(uBlurKind==1) w=1.+8.*pow(clamp(dot(t,L),0.,1.),6.); s+=t*w; n+=w; } return s/n; }
+  q=clamp(q,0.,1.); vec3 t=soften(q,lod); if(uBlurKind==1) w=1.+8.*pow(clamp(dot(t,L),0.,1.),6.); s+=t*w; n+=w; } return s/n; }
 // Dust, hairs and scratches of an old copy: 1 is a light mark, -1 a dark one.
 float dust(float much){ vec2 q=uv*uOut/min(uOut.x,uOut.y); float s=0.;
  for(int k=0;k<2;k++){ float n=k==0?9.:23.; vec2 cell=floor(q*n)+float(k)*57.; float h=hash(cell+3.1); if(h<much*.55){ vec2 at=vec2(hash(cell+11.),hash(cell+23.))*.7+.15,d=(fract(q*n)-at)/n; float a=hash(cell+31.)*6.28; d=vec2(cos(a)*d.x+sin(a)*d.y,(cos(a)*d.y-sin(a)*d.x)); bool hair=h<much*.08&&k==0; if(hair){ d.y+=d.x*d.x*14.; d.x*=.06; } float size=(hair?.0011:mix(.0009,.0026,hash(cell+41.)*hash(cell+43.))); s+=(1.-smoothstep(size*.55,size,length(d)))*(hash(cell+47.)<.72?1.:-1.)*(hair?.6:.85); } }
  for(int i=0;i<5;i++){ float f=float(i),h=hash(vec2(f,7.7)); if(h<much*.8){ float x=hash(vec2(f,1.3))*uOut.x/min(uOut.x,uOut.y)+noise(vec2(q.y*2.,f))*.002,from=hash(vec2(f,5.1))*.6; s+=(1.-smoothstep(.0003,.0009,abs(q.x-x)))*.4*smoothstep(from,from+.05,uv.y)*(1.-smoothstep(from+.3,from+.4,uv.y))*(.6+.4*noise(vec2(q.y*40.,f))); } }
  return clamp(s,-1.,1.); }
 // 0 on the picture, 1 on the frame around it.
-vec4 framed(vec3 c){ float unit=min(uOut.x,uOut.y); vec2 size=uOut/unit,q=uv*size; vec4 m=uMargin; float round=uFrame==1?.014:uFrame==2?.004:uFrame==3?.07:0.,rough=uFrame==1?noise(q*46.)*.0016+noise(q*150.)*.0009:0.;
- vec2 low=m.xy,high=size-m.zw,half_=(high-low)*.5,d=abs(q-(low+high)*.5)-half_+round; float s=length(max(d,0.))+min(max(d.x,d.y),0.)-round+rough,soft=max(1.2/unit,uFrame==3?.004:.0008); float on=smoothstep(-soft,soft,s);
- vec3 paper=uFrame==2?vec3(.957,.947,.918)+noise(q*220.)*.006:uFrame==4?vec3(.975,.97,.955):vec3(.022,.02,.02); if(uFrame==2) c*=1.-.35*smoothstep(-.012,0.,s); return vec4(mix(c,paper,on),on); }
+float weave(vec2 q){ return noise(q*220.)*.5+noise(q*vec2(520.,60.))*.25+noise(q*vec2(60.,520.))*.25; }
+vec4 framed(vec3 c){ float unit=min(uOut.x,uOut.y); vec2 size=uOut/unit,q=uv*size; vec4 m=uMargin; float round=uEdge.x,rag=uEdge.y,shade=uEdge.z,grain=uEdge.w;
+ float rough=rag*(noise(q*13.)*.0045+noise(q*46.)*.006+noise(q*150.)*.0045); if(rag>1.) rough+=rag*.004;
+ vec2 low=m.xy,high=size-m.zw,mid=(low+high)*.5,hal=(high-low)*.5,r=q-mid; float s;
+ if(uFrame==5){ // wide strokes from side to side, that end where the brush was lifted
+  float a=noise(vec2(q.y*46.,2.))*.5+noise(vec2(q.y*170.,5.))*.3+noise(vec2(q.y*14.,9.))*.5,e=noise(vec2(q.x*5.,q.y*120.)); s=max(abs(r.x)-hal.x+.022+a*.034,abs(r.y)-hal.y+.006+noise(vec2(q.x*7.,q.y*30.))*.009+e*.004); }
+ else if(uOval>.5) s=(length(r/hal)-1.)*min(hal.x,hal.y)+rough;
+ else { vec2 d=abs(r)-hal+round; s=length(max(d,0.))+min(max(d.x,d.y),0.)-round+rough; }
+ float soft=max(1.2/unit,round>.03?.002:.0008),on=smoothstep(-soft,soft,s); vec3 paper=uPaper; vec2 far=min(q,size-q); float edge=min(far.x,far.y);
+ if(shade>0.){ float inn=max(0.,-s),from=max(0.,-(max(abs(r.x+.006)-hal.x,abs(r.y+.008)-hal.y))); c*=1.-shade*(.45*exp(-inn*160.)+(uOval>.5?0.:.35*exp(-from*70.))); }
+ vec4 a=vec4(q.x/max(m.x,1e-4),q.y/max(m.y,1e-4),(size.x-q.x)/max(m.z,1e-4),(size.y-q.y)/max(m.w,1e-4)); float t=min(min(a.x,a.y),min(a.z,a.w)); bool level=t==a.y||t==a.w; bool lit=t==a.x||t==a.y;
+ if(uFrame==2){ // the holes, evenly spaced, and small marks between them
+  float n=floor(size.x/.066),pace=size.x/n,x=(fract(q.x/pace)-.5)*pace,y=min(abs(q.y-m.y*.5),abs(q.y-(size.y-m.w*.5))); vec2 h=abs(vec2(x,y))-vec2(.0165,m.y*.2)+.006; float hole=length(max(h,0.))+min(max(h.x,h.y),0.)-.006; paper+=noise(q*90.)*.006; paper=mix(vec3(.93,.92,.9),paper,smoothstep(-soft,soft,hole)); }
+ else if(uFrame==3){ vec2 g=level?q:q.yx; float w=noise(vec2(g.x*2.6,g.y*70.))*.5+noise(vec2(g.x*7.+3.,g.y*190.))*.35+noise(vec2(g.x*30.,g.y*420.))*.25; w+=.5*sin(g.y*150.+noise(g*vec2(1.7,9.))*7.)*.35;
+  float bevel=sin(clamp(t,0.,1.)*3.14159); paper*=(.8+.17*w)*(.74+.36*bevel)*(lit?1.06:.86); vec4 b=a; float second=9.; for(int i=0;i<4;i++) if(b[i]>t) second=min(second,b[i]); paper*=1.-.45*(1.-smoothstep(0.,.03,second-t)); }
+ else if(uFrame==4){ vec2 g=level?q:q.yx; float x=clamp(t,0.,1.),band=.52+.38*smoothstep(0.,.18,x)*(1.-smoothstep(.18,.42,x))*1.6+.55*smoothstep(.5,.72,x)*(1.-smoothstep(.72,.95,x))-.22*smoothstep(.93,1.,x); paper*=band*(lit?1.12:.8)*(1.+.05*noise(vec2(g.x*5.,g.y*600.))); paper+=.16*pow(max(band-.95,0.)*2.,2.); float second=9.; for(int i=0;i<4;i++) if(a[i]>t) second=min(second,a[i]); paper*=1.-.35*(1.-smoothstep(0.,.03,second-t)); }
+ else if(uFrame==6||uFrame==7){ vec3 sum=vec3(0); for(int i=0;i<24;i++){ float k=sqrt((float(i)+.5)/24.),w=float(i)*2.39996; vec2 p=clamp((uFrame==7?vec2(.5):uv)+vec2(cos(w),sin(w))*k*(uFrame==7?.45:.09),0.,1.); sum+=soften(p,max(0.,log2(uTall*(uFrame==7?.12:.035)))); } paper=sum/24.; if(uFrame==6) paper=mix(paper,paper*.82,.7); else { float l=dot(paper,L); paper=clamp(mix(vec3(l),paper,1.25)*(l>.5?1.12:.62),0.,1.); } }
+ paper*=1.+weave(q)*.055*grain;
+ for(int i=0;i<2;i++){ vec2 w=i==0?uRule.xy:uRule.zw; if(w.y>0.) paper=mix(paper,uInk,smoothstep(w.x-soft,w.x+soft,s)*(1.-smoothstep(w.x+w.y-soft,w.x+w.y+soft,s))); }
+ if(rag>1.4&&uFrame==1){ paper=mix(paper,min(paper*1.12+.03,1.),1.-smoothstep(0.,.012,s)); c*=1.-.35*exp(-max(0.,-s)*110.); } // the thin torn rim
+ if(uFrame==10){ float coal=smoothstep(-.075,-.004,s+noise(q*30.)*.008); c=mix(c,c*vec3(.62,.36,.18),smoothstep(0.,.6,coal)); c*=1.-smoothstep(.45,1.,coal)*.96; paper=mix(vec3(.03,.02,.015),paper,smoothstep(0.,.014,s)); }
+ vec3 all=mix(c,paper,on);
+ if(uFrame==11){ vec2 k=hal+.004-abs(r); float tri=k.x+k.y; if(k.x>0.&&k.y>0.&&tri<.1){ float e=smoothstep(.1,.1-soft*2.,tri); vec3 ink=dot(uPaper,L)<.4?vec3(.62,.55,.42):vec3(.13,.11,.1); ink*=.92+.1*weave(q)+.12*smoothstep(.088,.094,tri); all=mix(all,ink,e); } else if(tri<.112&&k.x>0.&&k.y>0.) all*=.8+.2*smoothstep(.1,.112,tri); }
+ if(uFrame==9) for(int i=0;i<2;i++){ vec2 at=vec2(i==0?low.x+.004:high.x-.004,low.y+.004),v=q-at; float w=i==0?-.78:.78; v=vec2(cos(w)*v.x+sin(w)*v.y,-sin(w)*v.x+cos(w)*v.y); vec2 h=abs(v)-vec2(.085+noise(vec2(v.y*260.,float(i)))*.0022,.024); float e=1.-smoothstep(-soft,soft,max(h.x,h.y)); all=mix(all*(1.-.18*(1.-smoothstep(0.,.008,max(h.x,h.y)))),mix(all,vec3(.93,.87,.68)*(.97+.05*noise(vec2(v.x*40.,v.y*5.))),.72),e); }
+ if(uFrame==8){ vec2 n=floor(size/.048),st=size/n,k=(fract(q/st)-.5)*st; float bite=edge==far.x?length(vec2(far.x,k.y)):length(vec2(far.y,k.x)); all=mix(vec3(.11,.105,.1),all,smoothstep(.0135-soft,.0135+soft,bite)); }
+ return vec4(clamp(all,0.,1.),on); }
 void main(){ float r; vec2 at=(uv-uFit.xy)/uFit.z+.5; pic=at; if(uRetro.z>0.) at.x+=(noise(vec2(uv.y*90.,3.))*.5+noise(vec2(uv.y*9.,8.)))*uRetro.z*.0035; if(uFrame>0||uRetro.z>0.) at=clamp(at,0.,1.); vec2 p=place(at,r);
  if(any(lessThan(p,vec2(-1e-5)))||any(greaterThan(p,vec2(1.00001)))){ o=vec4(0); return; }
  vec3 c=texture(uImage,p).rgb;

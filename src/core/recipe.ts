@@ -43,7 +43,7 @@ export const DEFAULTS: Readonly<Settings> = Object.freeze({
     'fx.dream': 0, 'fx.dreamSize': 40, 'fx.leak': 0, 'fx.leakAngle': 0, 'fx.leakHue': 20,
     // A focus of -1 follows the nearest thing by the middle.
     'fx.focusBlur': 0, 'fx.focus': -1, 'fx.focusRange': 25, 'fx.mist': 0, 'fx.mistFrom': 30, 'fx.mistWarm': 0,
-    'retro.frame': 'none', 'retro.dust': 0, 'retro.shift': 0, 'retro.lines': 0,
+    'retro.frame': 'none', 'frame.size': 100, 'frame.color': '', 'retro.dust': 0, 'retro.shift': 0, 'retro.lines': 0,
     'geometry.crop': [0, 0, 1, 1], 'geometry.angle': 0, 'geometry.turns': 0, 'geometry.flipX': false, 'geometry.flipY': false,
     'geometry.vertical': 0, 'geometry.horizontal': 0,
     'heal.spots': [],
@@ -62,6 +62,7 @@ export const GROUPS = [
     { id: 'detail', prefixes: ['detail.'], on: true },
     { id: 'lens', prefixes: ['lens.'], on: true },
     { id: 'effects', prefixes: ['effects.', 'blur.'], on: true },
+    { id: 'frame', prefixes: ['frame.', 'retro.frame'], on: true },
     { id: 'fx', prefixes: ['fx.', 'retro.'], on: true },
     { id: 'geometry', prefixes: ['geometry.'], on: false },
     { id: 'healing', prefixes: ['heal.'], on: false },
