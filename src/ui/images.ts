@@ -20,6 +20,11 @@ export async function open(bytes: Uint8Array, photo: Photo, full: boolean, limit
     return { source: { width: image.width, height: image.height, image }, info: null };
 }
 
+/** A picture no wider than this. A small one stays as it is. */
+async function smaller(blob: Blob, width: number): Promise<ImageBitmap> {
+    const image = await createImageBitmap(blob); if (image.width <= width) return image;
+    const small = await createImageBitmap(image, { resizeWidth: width, resizeQuality: 'medium' }); image.close(); return small;
+}
 /** Filmstrip pictures: a small copy of each photo, developed with its edits, one at a time. */
 export class Thumbnails {
     private small = new Map<string, Promise<ImageBitmap | null>>();
@@ -29,11 +34,11 @@ export class Thumbnails {
     private original(photo: Photo) {
         const key = photo.id + photo.version;
         if (!this.small.has(key)) this.small.set(key, (async () => {
-            const small = await this.host.small?.(photo).then((b) => createImageBitmap(b, { resizeWidth: 320, resizeQuality: 'medium' })).catch(() => null);
+            const small = await this.host.small?.(photo).then((b) => smaller(b, 320)).catch(() => null);
             if (small) return small; // otherwise from the photo itself
             const bytes = await this.host.bytes(photo);
             const blob = isRaw(photo.name, photo.mime) ? await rawPreview(decoder, bytes) : new Blob([bytes as BlobPart], { type: photo.mime });
-            const image = blob ? await createImageBitmap(blob, { resizeWidth: 480, resizeQuality: 'medium' }) : await this.develop(bytes);
+            const image = blob ? await smaller(blob, 480) : await this.develop(bytes);
             if (image && this.host.keepSmall) { const c = new OffscreenCanvas(image.width, image.height); c.getContext('2d')!.drawImage(image, 0, 0); void c.convertToBlob({ type: 'image/jpeg', quality: .84 }).then((file) => this.host.keepSmall!(photo, file)).catch(() => undefined); }
             return image;
         })().catch(() => null));

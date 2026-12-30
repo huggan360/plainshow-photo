@@ -2,7 +2,6 @@
 const SIGNS = {
     light: '<circle cx="24" cy="24" r="3.2"/><path d="M24 16.5v2M24 29.5v2M16.5 24h2M29.5 24h2M18.7 18.7l1.4 1.4M27.9 27.9l1.4 1.4M29.3 18.7l-1.4 1.4M20.1 27.9l-1.4 1.4"/>',
     object: '<path d="M17 21v-4h4M27 17h4v4M31 27v4h-4M21 31h-4v-4"/><circle cx="24" cy="24" r="3"/>',
-    behind: '<path d="M17 19h9v9h-9z"/><path d="M29 22h2.5v9.500h-9.500v-1"/>',
     focus: '<circle cx="24" cy="24" r="6.500"/><circle cx="24" cy="24" r="1.500"/>',
     middle: '<ellipse cx="24" cy="24" rx="8" ry="6"/><path d="M24 22v4M22 24h4"/>',
     color: '<path d="M18 31l1-3.500 7-7 2.500 2.500-7 7zM25 19.500l4.500 4.500M27 21l2-2.500a1.700 1.700 0 0 1 2.500 2.500l-2.500 2"/>',

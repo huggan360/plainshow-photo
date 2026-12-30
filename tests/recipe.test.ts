@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { noiseOf, ranked, STYLES, suggest } from '../src/core/suggest.ts';
+import { choices, noiseOf, ranked, styleOf, STYLES, suggest } from '../src/core/suggest.ts';
 import { guess, mostly, recognise, taste, wetness } from '../src/core/scene.ts';
 import type { Kinds, Scene } from '../src/core/scene.ts';
 import { DESCRIBED, SCENES } from '../src/core/scenes.data.ts';
@@ -8,7 +8,7 @@ import { autoFocus, behind, autoLight, brightest, ground, joinPresets, levels, m
 import { cast, dragged, near, turned, world } from '../src/core/mesh.ts';
 import { fromSource, LOCAL, toSource } from '../src/core/render.ts';
 import { CATEGORIES, LOOKS } from '../src/ui/presets.ts';
-import { blend, copy, empty, forget, get, isEdited, lamps, look, merge, paste, pendingAi, rebind, same, set, strength, usesClean, usesDepth, usesSurface, withAi, withLamps } from '../src/core/recipe.ts';
+import { blend, copy, DEFAULTS, empty, forget, get, isEdited, lamps, look, merge, paste, pendingAi, rebind, same, set, strength, usesClean, usesDepth, usesSurface, withAi, withLamps } from '../src/core/recipe.ts';
 import type { Lamp, Mask, Recipe } from '../src/core/recipe.ts';
 
 const mask = (id: string, kind: 'sky' | 'brush', settings = {}): Mask => ({ id, name: id, visible: true, amount: 100, order: 0, settings, parts: [{ id: id + 'p', kind, mode: 'add', shape: {}, ...(kind === 'sky' ? { computedFor: 'old' } : {}) }] });
@@ -171,8 +171,10 @@ test('noise is measured, and drawing without color is not taken for it', () => {
 });
 test('suggestions suit the scene, differ, and take care of noise', () => {
     const data = new Uint8ClampedArray(64 * 64 * 4).fill(120), facts = (kinds: Kinds, noise: number, models = true) => ({ look: () => ({ data, width: 64, height: 64 }) as ImageData, kinds, light: { 'light.exposure': .4 }, noise: { light: noise, color: noise * 3 }, sky: .3, models });
-    const list = [0, 1, 2].map((n) => suggest(facts({ night: 1 }, 6), n)); assert.equal(new Set(list.map((s) => s.style)).size, 3); assert.ok(list.some((s) => (s.clip.settings['detail.ai'] as number) > 0)); assert.ok(list.every((s) => s.why.length && s.light['light.exposure'] !== undefined));
-    assert.ok(!suggest(facts({ landscape: 1 }, .3), 0).clip.settings['detail.ai']); assert.ok([0, 1, 2, 3].every((n) => !suggest(facts({ night: 1 }, 9, false), n).clip.settings['detail.ai']));
+    const night = facts({ night: 1 }, 6), ids = choices(night, 0), list = ids.map((id) => suggest(night, id)); assert.equal(new Set(ids).size, 6); assert.deepEqual(ids.map((id) => !!styleOf(id).bold), [false, false, false, true, true, true], 'three calm, three bold');
+    assert.ok(list.some((s) => (s.clip.settings['detail.ai'] as number) > 0)); assert.ok(list.every((s) => s.light['light.exposure'] !== undefined)); assert.ok(!choices(night, 1).some((id) => ids.includes(id)), 'the next page has others'); assert.ok(choices(night, 9).every((id) => styleOf(id).id === id.split('+')[0]));
+    const day = facts({ landscape: 1 }, .3); assert.ok(choices(day, 0).every((id) => !suggest(day, id).clip.settings['detail.ai'])); const web = facts({ fog: 1 }, 9, false); assert.ok(choices(web, 0).every((id) => { const s = suggest(web, id).clip; return !s.settings['detail.ai'] && !s.settings['fx.mist'] && !s.masks.length; }), 'nothing that needs a model without one');
+    for (const s of STYLES) for (const key of Object.keys(s.settings)) assert.ok(key in DEFAULTS, `${s.id} sets ${key}`);
     for (const scene of SCENES) assert.ok(ranked({ [scene]: 1 }).length >= 2, scene); assert.equal(new Set(STYLES.map((s) => s.id)).size, STYLES.length);
 });
 test('what was made for one photo stays with it', () => {

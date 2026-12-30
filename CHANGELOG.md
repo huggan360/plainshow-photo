@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.7.0
+
+- **AI suggestions** shows six edits drawn on your photo to choose from: three that make the best of it and three bold ones, such as Blockbuster, Cyberpunk, Moonlight, Fairy tale and Film noir. Point at one to see it on the photo. Nothing changes until you click.
+- While a model works, its progress is shown on the photo with a way to cancel, and the settings wait until it is done.
+- The 3D view works for depth blur and mist too. A glowing frame shows what is sharp or where the mist begins, and can be dragged. The view has its own bar with pictures instead of words.
+- Much less text. Buttons and sliders speak for themselves, and what a button is called shows when you point at it.
+- A light finds its depth by itself and has one **Depth** slider. Double-click it to go back to automatic. **Behind an object** is gone, as it is no longer needed.
+- The settings go all the way down, and the photos below end beside them. Tall, wide and very small photos are shown whole.
+- A cleaner start page.
+
 ## v0.6.0
 
 - **Suggest an edit**, above Light: AI looks at what the photo is of, its light and its noise, and makes a whole edit that suits it, with a look, areas such as the sky or the subject where they need it, and noise taken away or kept as grain. It says what it did and why. **Another suggestion** gives another style, small previews show the first ones, and a slider sets the strength. It works for many photos at once.
