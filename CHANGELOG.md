@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.0
+
+- **Mist** is a volume of its own now. It drifts in banks, lies thicker along the ground and stands between things at different distances.
+- The lights in the photo light it up by themselves: street lamps, signs, windows, the moon and the sun, each in its own color. What stands in between throws shadows through the mist. Your own light sources do the same.
+- What is far into the mist gets softer, while hair and leaves in front stay sharp.
+- The sliders are the same. How fine the mist is drawn while you edit follows the graphics card, and a saved photo gets it finer.
+
 ## v0.7.0
 
 - **AI suggestions** shows six edits drawn on your photo to choose from: three that make the best of it and three bold ones, such as Blockbuster, Cyberpunk, Moonlight, Fairy tale and Film noir. Point at one to see it on the photo. Nothing changes until you click.

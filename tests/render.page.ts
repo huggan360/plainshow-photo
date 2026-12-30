@@ -50,6 +50,7 @@ void (async () => { try {
     const big = new OffscreenCanvas(3200, 2133), paper = big.getContext('2d')!; paper.drawImage(await createImageBitmap(img), 0, 0, 3200, 2133); r.load({ width: 3200, height: 2133, image: big });
     const all = { 'fx.sun': 50, 'fx.rays': 50, 'fx.bloom': 50, 'fx.halation': 50, 'fx.stars': 50, 'fx.dream': 50, 'fx.mist': 50, 'fx.relight': 50, 'fx.focusBlur': 50, 'fx.depth': 'v', 'blur.amount': 60 }; r.pixels(set(e, all), { ...deep, max: 1400 });
     const t1 = performance.now(); for (let i = 0; i < 10; i++) r.pixels(set(e, { ...all, 'fx.bloom': 50 + i }), { ...deep, max: 1400 }); check('time per frame with every effect at 3200 pixels', true, ((performance.now() - t1) / 10).toFixed(1) + ' ms');
+    const only = { 'fx.mist': 60, 'fx.depth': 'v' }; r.pixels(set(e, only), { ...deep, max: 1400 }); const t2 = performance.now(); for (let i = 0; i < 10; i++) r.pixels(set(e, { ...only, 'fx.mist': 60 + i }), { ...deep, max: 1400 }); check('time per frame with mist at 3200 pixels', true, ((performance.now() - t2) / 10).toFixed(1) + ' ms, level ' + (r as unknown as { power: number }).power);
     check('no GL errors', r.gl.getError() === 0);
 } catch (error) { out.push('FAIL ' + (error as Error).stack); }
 document.body.textContent = 'RESULT\n' + out.join('\n') + '\nEND'; })();

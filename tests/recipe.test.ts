@@ -190,3 +190,13 @@ test('rays land on what is in the way, and a drag in the turned view moves along
     const p: [number, number, number] = [.2, -.1, .7]; assert.deepEqual(turned(p, { yaw: 0, pitch: 0 }).slice(0, 2), [.2, -.1]);
     for (const v of [{ yaw: 1.2, pitch: .3 }, { yaw: -.5, pitch: 1.1 }]) { const by = dragged(.1, -.05, v), a = turned(p, v), b = turned([p[0] + by[0], p[1] + by[1], p[2] + by[2]], v); assert.ok(Math.abs(b[0] - a[0] - .1) < 1e-9 && Math.abs(b[1] - a[1] + .05) < 1e-9 && Math.abs(b[2] - a[2]) < 1e-9); }
 });
+
+test('mist finds the lights in a photo', async () => {
+    const { lightsIn } = await import('../src/core/auto.ts'), N = 128, far = { data: new Uint8Array(64 * 64), width: 64, height: 64 }, near = { data: new Uint8Array(64 * 64).fill(100), width: 64, height: 64 };
+    const picture = (color: (x: number, y: number) => number) => ({ data: new Uint8ClampedArray(N * N * 4).map((_, i) => (i % 4 === 3 ? 255 : color((i >> 2) % N / N, Math.floor((i >> 2) / N) / N))), width: N, height: N }) as never;
+    const spot = (x: number, y: number, a: number, b: number) => Math.hypot(x - a, y - b) < .03;
+    const lamps = lightsIn(picture((x, y) => (spot(x, y, .25, .3) || spot(x, y, .75, .4) ? 250 : 12)), near).sort((a, b) => a.x - b.x);
+    assert.equal(lamps.length, 2); assert.ok(Math.abs(lamps[0].x - .25) < .02 && Math.abs(lamps[1].y - .4) < .02 && lamps.every((l) => !l.sky && l.size < .1));
+    const day = lightsIn(picture((_, y) => (y < .4 ? 240 : 110)), far); assert.equal(day.length, 1); assert.ok(day[0].sky && day[0].y < .4);
+    assert.equal(lightsIn(picture((_, y) => (y < .4 ? 240 : 150)), near).length, 0, 'a white wall is no lamp'); assert.equal(lightsIn(picture(() => 8), near).length, 0);
+});

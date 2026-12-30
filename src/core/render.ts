@@ -1,8 +1,9 @@
 import { CLEAN, COLORS, covered, DEPTH_MAP, get, lamps, lampSize, MAX_LAMPS, strength, SURFACE } from './recipe.ts';
+import type { Shine } from './auto.ts';
 import type { Lamp, Mask, MaskPart, Recipe, Settings } from './recipe.ts';
 import { BLUR, CLEANED, DEVELOP, DRIFT, FINISH, INPUT, MASK, VERTEX, VIEW } from './shaders.ts';
-import { BOUNCE, BRIGHT, DEPTH, GLOW, REFINE, REFLECT, SPREAD } from './fx.ts';
-import { autoFocus, ground, stand } from './auto.ts';
+import { BOUNCE, BRIGHT, DEPTH, FOG, GLOW, HAZE, REFINE, REFLECT, SPREAD } from './fx.ts';
+import { autoFocus, ground, lightsIn, stand } from './auto.ts';
 
 /** Local adjustments, in the order the shader reads them, with their slider range. */
 export const LOCAL = [['exposure', 1], ['contrast', 100], ['highlights', 100], ['shadows', 100], ['whites', 100], ['blacks', 100], ['temp', 100], ['tint', 100], ['texture', 100], ['clarity', 100], ['dehaze', 100], ['saturation', 100]] as const;
@@ -102,7 +103,11 @@ export function curveTable(points: number[][], size = 1024): Float32Array {
     return out;
 }
 
+/** Mist, from quick to fine: its longest side, steps through it, and steps from there to each light. */
+const FOG_LEVELS = [[420, 12, 10], [720, 18, 14], [1200, 32, 24]] as const;
+
 export class Renderer {
+    private power = -1; private shine?: { source: Target; version: string; lights: Shine[] };
     readonly gl: WebGL2RenderingContext;
     private programs = new Map<string, { program: WebGLProgram; at: Map<string, WebGLUniformLocation | null> }>();
     private source?: Target; private wide?: Target; private fine?: Target; private developed?: Target; private made?: Target; private madeKey = ''; private mip?: Target; private mipKey = '';
@@ -207,6 +212,13 @@ export class Renderer {
         p.bind(0, 'uImage', this.source!.texture); p.set({ uGain: 1 }); p.draw(to); this.gl.readPixels(0, 0, 96, 96, this.gl.RGBA, this.gl.UNSIGNED_BYTE, px); this.free(to);
         for (let i = 0; i < l.length; i++) l[i] = Math.round(px[i * 4] * .2126 + px[i * 4 + 1] * .7152 + px[i * 4 + 2] * .0722); l.sort();
         const v = Math.max(1, l[Math.floor(l.length * .7)]) / 255, linear = v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; return 2 ** Math.round(Math.log2(Math.min(8, Math.max(1, .2 / linear))));
+    }
+    /** The lights in the photo itself, found once for a photo and its depth. */
+    private ownLights(depth: Shape): Shine[] {
+        if (this.shine?.source === this.source && this.shine?.version === depth.version) return this.shine!.lights;
+        const N = 128, gain = this.gain(), to = this.target(N, N, this.gl.RGBA8), small = this.smaller(this.source!), p = this.use('view', VIEW), px = new Uint8Array(N * N * 4);
+        p.bind(0, 'uImage', small.texture); p.set({ uGain: gain }); p.draw(to); this.gl.readPixels(0, 0, N, N, this.gl.RGBA, this.gl.UNSIGNED_BYTE, px); this.free(to); this.free(small);
+        this.shine = { source: this.source!, version: depth.version, lights: lightsIn({ data: px, width: N, height: N } as never, depth).slice(0, 10 - MAX_LAMPS) }; return this.shine.lights;
     }
     /** The photo for the denoising model, in the size it has here. */
     forModel(): { data: Uint8Array; width: number; height: number; gain: number } {
@@ -345,8 +357,8 @@ export class Renderer {
         const lights = lamps(recipe).filter((l) => !l.off).slice(0, MAX_LAMPS), scene = lights.filter((l) => l.scene > 0), shining = lights.filter((l) => l.glow > 0 || l.rays > 0);
         const place = (l: Lamp) => (depth && covered(l) ? (l.deep! < 0 ? stand(depth, [l.x, l.y]) : l.deep!) / 100 : -1);
         const about = get(recipe, 'fx.surface') as string, felt = about && depth ? bitmaps({ id: SURFACE, kind: 'subject', mode: 'add', shape: {}, computedFor: about }) : null, surface = felt?.version === about ? felt : null, mirrored = surface ? lights.filter((l) => (l.reflect ?? 0) > 0) : [];
-        const near = !!depth && (v('focusBlur') > 0 || v('mist') > 0 || scene.length > 0), glow = shining.length > 0 || ['bloom', 'halation', 'stars', 'dream'].some((k) => v(k) > 0);
-        if (all <= 0 || (!near && !glow && !mirrored.length)) { this.free(this.made); this.made = undefined; this.madeKey = ''; return base; }
+        const near = !!depth && (v('focusBlur') > 0 || scene.length > 0), misty = !!depth && v('mist') > 0, glow = shining.length > 0 || ['bloom', 'halation', 'stars', 'dream'].some((k) => v(k) > 0);
+        if (all <= 0 || (!near && !misty && !glow && !mirrored.length)) { this.free(this.made); this.made = undefined; this.madeKey = ''; return base; }
         // Half the size is four times as fast, and looks the same when no more than that is shown.
         const size = shown <= .5 ? .5 : 1, width = Math.round(s.width * size), height = Math.round(s.height * size);
         const key = JSON.stringify([size, this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth, !!surface]);
@@ -357,7 +369,7 @@ export class Renderer {
         if (near) next((to) => {
             const small = this.smaller(from), p = this.use('depth', DEPTH), focus = get(recipe, 'fx.focus') as number;
             p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map);
-            p.set({ uBlur: [v('focusBlur') * all, focus < 0 ? autoFocus(depth!) : focus / 100, v('focusRange')], uMist: [v('mist') * all, v('mistFrom'), v('mistWarm')], uAspect: aspect, uTall: small.height });
+            p.set({ uBlur: [v('focusBlur') * all, focus < 0 ? autoFocus(depth!) : focus / 100, v('focusRange')], uAspect: aspect, uTall: small.height });
             p.int('uLamps', scene.length); p.list('uLamp', 3, scene.flatMap((l) => [l.x, l.y, strength(l.scene) * all])); p.list('uTone', 3, scene.flatMap(tone)); p.list('uAt', 1, scene.map(place));
             p.draw(to); this.free(small);
         });
@@ -367,6 +379,20 @@ export class Renderer {
             p.int('uLamps', mirrored.length); p.list('uLamp', 4, mirrored.flatMap((l) => [l.x, l.y, (covered(l) && l.deep! >= 0 ? l.deep! : stand(depth!, [l.x, l.y])) / 100, lampSize(l.size)])); p.list('uTone', 3, mirrored.flatMap(tone)); p.list('uHow', 2, mirrored.flatMap((l) => [strength(l.reflect!) * all * 4, (l.wet ?? 50) / 100]));
             p.draw(lit); const mean = this.mips(lit), copy = this.use('spread', SPREAD); copy.bind(0, 'uImage', lit.texture); copy.draw(mean); this.shrink(mean);
             const b = world('bounce', BOUNCE); b.bind(4, 'uLight', lit.texture); b.bind(5, 'uSpread', mean.texture); b.draw(to); this.free(mean); this.free(lit); this.free(small);
+        });
+        if (misty) next((to) => {
+            const small = this.smaller(from), mist = [v('mist') * all, v('mistFrom'), v('mistWarm')], own = this.ownLights(depth!), added = lights.filter((l) => l.glow > 0 || l.rays > 0 || l.scene > 0);
+            const draw = (level: number) => {
+                const [long, steps, shadow] = FOG_LEVELS[level], k = Math.min(1, long / Math.max(width, height)), fog = this.target(Math.max(8, Math.round(width * k)), Math.max(8, Math.round(height * k))), p = this.use('fog', FOG);
+                p.bind(0, 'uMip', small.texture); p.bind(1, 'uDepth', map); p.set({ uMist: mist, uAspect: aspect, uTall: small.height }); p.int('uSteps', steps); p.int('uShadow', shadow); p.int('uLamps', added.length + own.length);
+                p.list('uLamp', 4, [...added.flatMap((l) => { const at = place(l); return [l.x, l.y, at < 0 ? stand(depth!, [l.x, l.y]) / 100 : at, lampSize(l.size)]; }), ...own.flatMap((l) => [l.x, l.y, l.deep, l.size])]);
+                p.list('uTone', 3, [...added.flatMap(tone), ...own.flatMap(() => [1, 1, 1])]); p.list('uHow', 3, [...added.flatMap((l) => [strength(Math.max(l.glow, l.rays, l.scene)) * 5, 0, 0]), ...own.flatMap((l) => [l.power * (l.sky ? 1.3 : 3), l.sky ? 1 : 0, 1])]);
+                p.draw(fog); return fog;
+            };
+            // How fine the mist can be while editing depends on the graphics card, so it is timed once. The first drawing only gets it ready.
+            if (this.power < 0) { const px = new Float32Array(4), time = () => { const start = performance.now(), t = draw(0); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, px); this.free(t); return performance.now() - start; }; time(); const ms = Math.min(time(), time()); this.power = ms < 5 ? 2 : ms < 22 ? 1 : 0; }
+            const fog = draw(Math.min(2, this.power + (size === 1 ? 1 : 0))), p = this.use('haze', HAZE);
+            p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map); p.bind(3, 'uFog', fog.texture); p.set({ uMist: mist, uAspect: aspect, uTall: small.height }); p.draw(to); this.free(fog); this.free(small);
         });
         if (glow) next((to) => {
             const small = this.smaller(from), bright = this.mips(from), b = this.use('bright', BRIGHT);

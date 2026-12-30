@@ -78,6 +78,36 @@ export function brightest(image: Picture): [number, number] {
     return [Math.round(at[0] * 1000) / 1000, Math.round(at[1] * 1000) / 1000];
 }
 
+export interface Shine { x: number; y: number; deep: number; size: number; power: number; sky: boolean }
+/**
+ * The lights in the photo itself, strongest first: lamps, windows and signs in the dark, and by day the sky or the sun.
+ * Places and sizes are parts of the picture, `deep` is 0 far away and 1 up close.
+ */
+export function lightsIn(image: Picture, depth: { data: Uint8Array; width: number; height: number }, most = 5): Shine[] {
+    const { width: w, height: h, data } = image, n = w * h, light = new Float32Array(n), soft = new Float32Array(n);
+    for (let i = 0; i < n; i++) light[i] = Math.max(data[i * 4] * .2126 + data[i * 4 + 1] * .7152 + data[i * 4 + 2] * .0722, Math.max(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]) * .8) / 255;
+    const sorted = Float32Array.from(light).sort(), top = sorted[Math.floor(n * .997)], middle = sorted[n >> 1] / Math.max(top, .01), found: Shine[] = [], taken = new Uint8Array(n);
+    if (top < .12) return [];
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let sum = 0, m = 0; for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) if (x + a >= 0 && x + a < w && y + b >= 0 && y + b < h) { sum += light[(y + b) * w + x + a]; m++; } soft[y * w + x] = Math.min(1, sum / m / top); }
+    const far = (i: number) => depth.data[Math.floor((Math.floor(i / w) + .5) / h * depth.height) * depth.width + Math.floor((i % w + .5) / w * depth.width)] / 255;
+    for (let round = 0; round < most * 4 && found.length < most; round++) {
+        let best = -1, value = 0; for (let i = 0; i < n; i++) if (!taken[i] && soft[i] > value) { value = soft[i]; best = i; }
+        if (best < 0 || value < Math.max(.5, middle * 1.15)) break;
+        // Everything around it that shines about as much is the same light, and so is what it fades into.
+        const stack = [best]; taken[best] = 1; let area = 0, sum = 0, sx = 0, sy = 0, deep = 0;
+        while (stack.length) {
+            const i = stack.pop()!, x = i % w, y = Math.floor(i / w), k = Math.max(0, soft[i] - value * .8) ** 2 + 1e-6; if (soft[i] > value * .72) area++; sum += k; sx += (x + .5) * k; sy += (y + .5) * k; deep += far(i) * k;
+            for (const [a, b] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const p = x + a, q = y + b, j = q * w + p; if (p >= 0 && q >= 0 && p < w && q < h && !taken[j] && (soft[j] > value * .72 || (soft[j] > .3 && soft[j] <= soft[i]))) { taken[j] = 1; stack.push(j); } }
+        }
+        const size = Math.sqrt(area / n), sky = deep / sum < .1 && (size > .12 || middle > .35);
+        if (!sky && (middle > .55 || size > .35 || (middle > .4 && deep / sum > .5))) continue; // by day a white wall is no lamp
+        if (sky && found.some((l) => l.sky)) continue;
+        // A light among many dark things tells more than one in a bright picture.
+        found.push({ x: sx / sum / w, y: sy / sum / h, deep: Math.min(1, deep / sum + (sky ? 0 : .02)), size: clamp(size, .012, .4), power: clamp((value - middle) * 1.5, .15, 1) * (sky ? 1 : clamp(.45 + size * 6, .45, 1.2)), sky });
+    }
+    return found;
+}
+
 /** How near the thing in focus is, when nobody has chosen: what is closest around the middle. */
 export function autoFocus(depth: { data: Uint8Array; width: number; height: number }): number {
     const bins = new Uint32Array(256), { width: w, height: h, data } = depth; let n = 0;
@@ -124,7 +154,7 @@ export function mood(kind: Mood, image: Picture, deep: boolean): Settings {
         case 'dream': return { 'fx.dream': n(60), 'fx.dreamSize': 55, 'fx.bloom': n(28), 'fx.bloomFrom': from, 'fx.bloomSize': 70, 'fx.bloomWarm': 15 };
         case 'night': return { 'fx.bloom': dark ? 38 : n(30), 'fx.bloomFrom': Math.max(from, 72), 'fx.bloomSize': 18, 'fx.bloomWarm': 8, 'fx.stars': dark ? 38 : n(30), 'fx.starsPoints': 3, 'fx.starsLength': 35, 'fx.starsAngle': 15, 'fx.halation': dark ? 40 : n(25) };
         case 'film': return { 'fx.halation': n(45), 'fx.bloom': n(18), 'fx.bloomFrom': from, 'fx.bloomWarm': 30, 'fx.leak': n(dark ? 8 : 38), 'fx.leakAngle': sun[0] < .5 ? 180 : 0, 'fx.leakHue': 18 };
-        case 'mist': return { 'fx.mist': 40, 'fx.mistFrom': 35, 'fx.mistWarm': 5, 'fx.dream': n(18), ...lamp({ rays: up(45), length: 75, sat: 15, deep: AUTO }) };
+        case 'mist': return { 'fx.mist': 40, 'fx.mistFrom': 35, 'fx.mistWarm': 5, 'fx.dream': n(12) };
         case 'depth': return { 'fx.focusBlur': 55, 'fx.focusRange': 25, 'fx.focus': -1 };
     }
 }

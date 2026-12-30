@@ -22,8 +22,8 @@ void main(){ float d=texture(uDepth,uv).r,low=d,high=d; vec2 r=vec2(.009/uAspect
    a=smoothstep(.2,.8,clamp(a,0.,1.)*.75+clamp(was,0.,1.)*.25); d=mix(d,mix(D.y,D.x,a),smoothstep(.05,.15,apart)); } }
  o=vec4(d,0,0,1); }`;
 
-/** What needs to know how far away things are: light on the scene, depth blur and mist. uDepth is 1 up close, 0 far away. */
-export const DEPTH = HEAD + DISK + `uniform sampler2D uImage,uMip,uDepth; uniform vec3 uBlur; uniform vec3 uMist; uniform vec3 uLamp[6]; uniform vec3 uTone[6]; uniform int uLamps; uniform float uAspect,uTall;
+/** What needs to know how far away things are: light on the scene and depth blur. uDepth is 1 up close, 0 far away. */
+export const DEPTH = HEAD + DISK + `uniform sampler2D uImage,uMip,uDepth; uniform vec3 uBlur; uniform vec3 uLamp[6]; uniform vec3 uTone[6]; uniform int uLamps; uniform float uAspect,uTall;
 uniform float uAt[6]; float depth(vec2 p){ return texture(uDepth,p).r; }
 float coc(float d){ return clamp((abs(d-uBlur.y)-uBlur.z*.5)/.45,0.,1.)*uBlur.x; }
 void main(){ vec3 c=dec(texture(uImage,uv).rgb); float d=depth(uv);
@@ -40,9 +40,52 @@ void main(){ vec3 c=dec(texture(uImage,uv).rgb); float d=depth(uv);
   for(int i=0;i<uLamps;i++){ vec3 to=vec3((uLamp[i].xy-uv)*vec2(uAspect,1),uAt[i]<0.?.35:(uAt[i]-d)*1.3+.03); // from behind, it only reaches what is further away
    float far=length(to.xy); sum+=uLamp[i].z*max(dot(N,normalize(to)),0.)/(1.+far*far*1.6)*2.4*uTone[i]; dim=max(dim,uLamp[i].z); near=min(near,far); }
   c*=1.+sum-dim*.45*smoothstep(.1,1.1,near); }
- if(uMist.x>0.){ float far=1.-d,drift=noise(uv*vec2(uAspect*2.5,7.)+3.)*.6+noise(uv*vec2(uAspect*6.,17.))*.4,t=1.-exp(-pow(max(0.,(far-uMist.y)/max(1.-uMist.y,.05)),1.3)*uMist.x*(3.+1.6*(drift-.5)));
-  vec3 air=dec(textureLod(uMip,uv,20.).rgb); air=mix(air,vec3(dot(air,L)),.4); air=(air*.8+.32*smoothstep(0.,.35,dot(air,L))+.03)*warmth(uMist.z*.5); c=mix(c,air,t); }
  o=vec4(enc(c),1); }`;
+
+/** How much mist there is on the way to a depth, before it drifts. uMist: how much, where it begins, how warm. */
+const THICK = `uniform vec3 uMist; float thick(float d){ return pow(max(0.,(1.-d-uMist.y)/max(1.-uMist.y,.05)),1.3)*uMist.x*3.; }
+`;
+/**
+ * Mist as a volume. Along the way to each point it is as thick as it drifts there, and at every step the lights look
+ * in through the depth map: what stands between throws its shadow through the mist. Gives the light in the mist, and
+ * in alpha how thick it is compared to THICK. Neighbours take their steps in different places, and HAZE joins them.
+ * uLamp: place, depth, size. uHow: how strong, whether it is the sky, whether its color is the photo's own.
+ */
+export const FOG = HEAD + THICK + `uniform sampler2D uMip,uDepth; uniform vec4 uLamp[10]; uniform vec3 uTone[10]; uniform vec3 uHow[10]; uniform int uLamps,uSteps,uShadow; uniform float uAspect,uTall;
+const float B=.04; float hash(vec3 p){ p=fract(p*.1031); p+=dot(p,p.zyx+31.32); return fract((p.x+p.y)*p.z); }
+float noise(vec3 p){ vec3 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); vec2 e=vec2(0,1);
+ return mix(mix(mix(hash(i),hash(i+e.yxx),f.x),mix(hash(i+e.xyx),hash(i+e.yyx),f.x),f.y),mix(mix(hash(i+e.xxy),hash(i+e.yxy),f.x),mix(hash(i+e.xyy),hash(i+1.),f.x),f.y),f.z); }
+/** Banks and wisps, thicker along the ground. One on the whole. */
+float drift(vec2 X,float d){ float z=-log(d+B); vec3 q=vec3(X*vec2(2.2,5.5)*(1.+.3*z),z*2.6)+7.; q.x+=noise(q*.7+20.)*1.4; float n=noise(q)*.55+noise(q*2.3+5.)*.3+noise(q*5.1+9.)*.15; return max(.12,1.+(n-.5)*2.1)*mix(.8,1.25,smoothstep(-.35,.45,X.y)); }
+void main(){ float d=texture(uDepth,uv).r,most=1.-uMist.y; vec2 one=vec2(uAspect,1),X=(uv-.5)*one; ivec2 cell=ivec2(gl_FragCoord.xy)&3; float turn=(float((cell.x*5+cell.y*7+cell.x*cell.y*3)&15)+.5)/16.;
+ if(d>=most){ o=vec4(0,0,0,1); return; }
+ vec3 own[10]; for(int i=0;i<uLamps;i++) { own[i]=uTone[i]; if(uHow[i].z>.5){ // a lamp is burnt out to white in most photos, and shows its color around it
+  float l=log2(max(1.,uLamp[i].w*uTall*.5)); vec3 c=dec(min(textureLod(uMip,uLamp[i].xy,l).rgb,1.)),about=dec(min(textureLod(uMip,uLamp[i].xy,l+2.).rgb,1.))+.004; if(uHow[i].y<.5) c=mix(c,about/max(about.r,max(about.g,about.b))*max(c.r,max(c.g,c.b)),.65); own[i]=c+.02; } }
+ float all=thick(d),was=0.,gone=0.,through=1.; vec3 sum=vec3(0);
+ for(int s=0;s<uSteps;s++){ float t=(float(s)+1.)/float(uSteps),mid=(float(s)+turn)/float(uSteps),here=mix(most,d,mid),to=thick(mix(most,d,t)),part=(to-was)*drift(X,here); was=to; gone+=part;
+  float left=through*exp(-part),w=through-left; through=left; if(w<.0015) continue; vec3 lit=vec3(0);
+  for(int i=0;i<uLamps;i++){ vec4 lamp=uLamp[i]; float sky=uHow[i].y,at=lamp.z+B; vec2 gap=(lamp.xy-uv)*one; float across=length(gap),fall;
+   if(sky>.5) fall=.75*exp(-across*3.4)+.3*exp(-across*1.1);
+   else { vec3 way=vec3((lamp.xy-.5)*one,1)/at-vec3(X,1)/(here+B); float x=max(0.,length(way)*at-lamp.w*.5); fall=exp(-x*uMist.x*1.2)*(1.1/(1.+150.*x*x)+.11/(1.+10.*x*x)); }
+   fall*=uHow[i].x; if(fall<.004) continue;
+   // One over the distance is linear across the picture, so the way to the light is a straight line in the depth map too.
+   float free=1.,wide=.012+lamp.w*.05; for(int k=0;k<uShadow;k++){ float r=(float(k)+fract(turn*7.+float(s)*.618))/float(uShadow); r*=mix(1.,r,.35); vec2 p=mix(uv,lamp.xy,r); float over=textureLod(uDepth,p,0.).r-mix(here,lamp.z,r);
+     float hit=smoothstep(.012,.012+wide,over); hit*=1.-smoothstep(.22,.42,over); free*=1.-hit*(sky>.5?min(1.,5./float(uShadow)):min(1.,8./float(uShadow))); if(free<.02) break; }
+   lit+=own[i]*fall*free; }
+  sum+=lit*w; }
+ o=vec4(min(sum/max(1.-through,1e-4),12.),all>1e-4?clamp(gone/all,.1,3.):1.); }`;
+/** The mist over the photo. What is behind it gets softer, as light is thrown about on the way here. */
+export const HAZE = HEAD + DISK + THICK + `uniform sampler2D uImage,uMip,uDepth,uFog; uniform float uAspect,uTall;
+void main(){ vec3 c=dec(texture(uImage,uv).rgb); float d=texture(uDepth,uv).r,all=thick(d);
+ if(all>0.){ vec2 px=1./vec2(textureSize(uFog,0)); vec4 f=vec4(0); float n=0.; // the same depth only, so that hair and leaves stay clean
+  for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){ vec2 p=uv+vec2(x,y)*px; float w=(x==-2||x==2?.5:1.)*(y==-2||y==2?.5:1.)*(exp(-abs(textureLod(uDepth,p,0.).r-d)*45.)+.002); f+=textureLod(uFog,p,0.)*w; n+=w; } f/=n;
+  float left=exp(-all*f.a),r=.004+.03*(1.-left),m=0.; vec3 s=vec3(0); for(float i=0.;i<20.;i++){ float a=i*GOLD; vec2 p=uv+vec2(cos(a)/uAspect,sin(a))*sqrt((i+.5)/20.)*r; float w=1.-smoothstep(.02,.08,textureLod(uDepth,p,0.).r-d)+.001; s+=dec(textureLod(uMip,p,max(0.,log2(r*uTall/3.5))).rgb)*w; m+=w; }
+  c=mix(c,s/m,.65*(1.-left));
+  vec3 air=dec(textureLod(uMip,uv,20.).rgb),by=dec(textureLod(uMip,uv,max(0.,log2(uTall*.3))).rgb); air=mix(air,by,.35); air=mix(air,vec3(dot(air,L)),.35); air=(air*.8+.26*smoothstep(.05,.4,dot(air,L))+.006);
+  vec3 tint=warmth(uMist.z*.5); c=c*left+air*tint*(1.-left);
+  c=1.-(1.-min(c,1.))*exp(-f.rgb*tint*(1.-left)); }
+ // Slow slopes would show steps without a little noise.
+ o=vec4(enc(c)+(hash(gl_FragCoord.xy)-.5)/900.,1); }`;
 
 /**
  * The world as the depth map tells it. For a plane, one over the distance is linear across the picture, so its slope
