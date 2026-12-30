@@ -6,7 +6,7 @@ import { DESCRIBED, SCENES } from '../src/core/scenes.data.ts';
 import { autoFocus, behind, autoLight, brightest, joinPresets, levels, mood } from '../src/core/auto.ts';
 import { fromSource, LOCAL, toSource } from '../src/core/render.ts';
 import { CATEGORIES, LOOKS } from '../src/ui/presets.ts';
-import { copy, empty, get, isEdited, lamps, look, merge, paste, pendingAi, same, set, strength, usesDepth, withAi, withLamps } from '../src/core/recipe.ts';
+import { blend, copy, empty, forget, get, isEdited, lamps, look, merge, paste, pendingAi, same, set, strength, usesDepth, withAi, withLamps } from '../src/core/recipe.ts';
 import type { Lamp, Mask, Recipe } from '../src/core/recipe.ts';
 
 const mask = (id: string, kind: 'sky' | 'brush', settings = {}): Mask => ({ id, name: id, visible: true, amount: 100, order: 0, settings, parts: [{ id: id + 'p', kind, mode: 'add', shape: {}, ...(kind === 'sky' ? { computedFor: 'old' } : {}) }] });
@@ -103,6 +103,20 @@ test('automatic focus takes what is near the middle, not the ground', () => {
 test('a place in the original is found again after crop, turn and tilt', () => {
     const r = set(empty(), { 'geometry.crop': [.1, .2, .6, .5], 'geometry.angle': 7, 'geometry.turns': 1, 'geometry.flipX': true, 'geometry.vertical': 20, 'lens.distortion': 15 });
     for (const [u, v] of [[.3, .6], [.9, .1]]) { const back = fromSource(r, 300, 200, ...toSource(r, 300, 200, u, v)); assert.ok(Math.hypot(back[0] - u, back[1] - v) < 1e-4, back.join()); }
+});
+test('a place is found again inside a frame, and the frame keeps the whole width', () => {
+    for (const frame of ['film', 'instant', 'rounded', 'white']) { const r = set(empty(), { 'retro.frame': frame, 'geometry.crop': [.1, .1, .5, .8] }); for (const [u, v] of [[.3, .6], [.8, .2]]) { const back = fromSource(r, 300, 200, ...toSource(r, 300, 200, u, v)); assert.ok(Math.hypot(back[0] - u, back[1] - v) < 1e-4, frame + back.join()); } }
+    const [left] = toSource(set(empty(), { 'retro.frame': 'instant' }), 1500, 1000, .03, .4), [right] = toSource(set(empty(), { 'retro.frame': 'instant' }), 1500, 1000, .97, .4); assert.ok(Math.abs(left) < .001 && Math.abs(right - 1) < .001, [left, right].join());
+});
+test('a preset can be made weaker and stronger', () => {
+    const from = set(empty(), { 'light.exposure': 1, 'presence.clarity': 10 }), to = look(from, { groups: [], settings: { 'presence.clarity': 40, 'light.exposure': 0, 'grade.shadows.hue': 200, 'grade.shadows.sat': 30, 'curve.rgb': [[0, .1], [1, 1]] }, masks: [{ id: 's', name: 's', visible: true, amount: 80, order: 0, settings: { exposure: 1 }, parts: [] }] });
+    assert.deepEqual(blend(from, to, 0), from); assert.deepEqual(blend(from, to, 1).settings, to.settings);
+    const half = blend(from, to, .5); assert.equal(get(half, 'grade.shadows.hue'), 200); assert.equal(get(half, 'grade.shadows.sat'), 15); assert.ok(Math.abs((get(half, 'curve.rgb') as number[][])[0][1] - .05) < 1e-9); assert.equal(Object.values(half.masks)[0].amount, 40);
+    assert.equal(get(blend(from, to, 1.5), 'grade.shadows.sat'), 45); assert.ok((get(blend(from, to, 1.5), 'presence.clarity') as number) <= 100);
+});
+test('looking again gives AI parts new names and leaves painted ones', () => {
+    let n = 0; const part = (id: string, kind: 'subject' | 'brush') => ({ id, kind, mode: 'add' as const, shape: {}, computedFor: 'v1' }), r = { ...set(empty(), { 'fx.depth': 'v1', 'fx.mist': 20 }), masks: { m: { id: 'm', name: 'm', visible: true, amount: 100, order: 0, settings: {}, parts: [part('a', 'subject'), part('b', 'brush')] } } };
+    const out = forget(r, () => 'new' + n++); assert.deepEqual(out.masks.m.parts.map((p) => [p.id, p.computedFor]), [['new0', undefined], ['b', undefined]]); assert.deepEqual(out.settings, { 'fx.mist': 20 });
 });
 test('presets from two devices are joined, and deleted ones stay deleted', () => {
     const p = (...ids: string[]) => ids.map((id) => ({ id })), ids = (l: { id: string }[]) => l.map((x) => x.id).sort().join();

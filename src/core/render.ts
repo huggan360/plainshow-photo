@@ -44,10 +44,24 @@ export function outputSize(recipe: Recipe, width: number, height: number): [numb
     return [Math.max(1, Math.round(w * crop[2])), Math.max(1, Math.round(h * crop[3]))];
 }
 
+/** The frames, with how wide each side is (left, top, right, bottom) in parts of the short side. */
+const FRAMES: Record<string, [number, number, number, number]> = { film: [.028, .028, .028, .028], instant: [.045, .045, .045, .17], rounded: [.035, .035, .035, .035], white: [.03, .03, .03, .03] };
+/** The picture is made smaller to fit inside its frame: the middle of the opening, and how much smaller. */
+function framing(recipe: Recipe, w: number, h: number): [number, number, number] {
+    const m = FRAMES[get(recipe, 'retro.frame') as string]; if (!m) return [.5, .5, 1];
+    const unit = Math.min(w, h), x = m[0] * unit / w, y = m[1] * unit / h, wide = 1 - x - m[2] * unit / w, tall = 1 - y - m[3] * unit / h;
+    return [x + wide / 2, y + tall / 2, Math.max(wide, tall)];
+}
+/** From a point of the finished picture, frame included, to one of the picture in it. */
+export function inFrame(recipe: Recipe, width: number, height: number, u: number, v: number): [number, number] {
+    const [x, y, k] = framing(recipe, ...outputSize(recipe, width, height)); return [(u - x) / k + .5, (v - y) / k + .5];
+}
+
 /** Where a point of the finished picture (0 to 1) comes from in the original. Mirrors FINISH. */
 export function toSource(recipe: Recipe, width: number, height: number, u: number, v: number): [number, number] {
     const [w, h] = orientedSize(recipe, width, height), crop = get(recipe, 'geometry.crop') as number[];
     const a = num(recipe, 'geometry.angle') * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+    [u, v] = inFrame(recipe, width, height, u, v);
     let x = (crop[0] + u * crop[2] - .5) * w, y = (crop[1] + v * crop[3] - .5) * h;
     [x, y] = [c * x + s * y, -s * x + c * y];
     const p = Math.max(.1, 1 + num(recipe, 'geometry.horizontal') / 200 * x / w + num(recipe, 'geometry.vertical') / 200 * y / h);
@@ -329,6 +343,7 @@ export class Renderer {
         p.bind(0, 'uImage', picture.texture); p.bind(1, 'uMip', blur ? this.mip!.texture : picture.texture); p.int('uBlurKind', Math.max(0, BLURS.indexOf(get(recipe, 'blur.type') as never)));
         p.set({ uVigAt: at('effects'), uBlur: [blur ? v('blur.amount') / 100 : 0, v('blur.midpoint') / 100, v('blur.feather') / 100], uBlurAt: at('blur'), uBlurAngle: v('blur.angle') * Math.PI / 180, uTall: blur ? this.mip!.height : 1,
             uLeak: [uncropped || overlay ? 0 : v('fx.leak') * v('fx.amount') / 10000, v('fx.leakAngle') * Math.PI / 180, v('fx.leakHue') / 360] }); p.int('uTurns', v('geometry.turns'));
+        p.set({ uRetro: uncropped || overlay ? [0, 0, 0] : [v('retro.dust') / 100, v('retro.shift') / 100, v('retro.lines') / 100] }); const edge = uncropped ? 'none' : get(recipe, 'retro.frame') as string; p.int('uFrame', 1 + Object.keys(FRAMES).indexOf(edge)); p.set({ uMargin: FRAMES[edge] ?? [0, 0, 0, 0], uFit: uncropped ? [.5, .5, 1] : framing(recipe, to.width, to.height) });
         p.set({ uCrop: uncropped ? [0, 0, 1, 1] : get(recipe, 'geometry.crop') as number[], uSize: orientedSize(recipe, s.width, s.height), uAngle: v('geometry.angle') * Math.PI / 180, uPersp: [v('geometry.horizontal') / 200, v('geometry.vertical') / 200],
             uFlipXY: [get(recipe, 'geometry.flipX') ? -1 : 1, get(recipe, 'geometry.flipY') ? -1 : 1], uDistort: v('lens.distortion') / 500, uLensV: v('lens.vignette') / 100, uPx: [1 / s.width, 1 / s.height],
             uSharp: [v('detail.sharpen') / 100 * Math.min(1, .35 + k), v('detail.radius'), v('detail.masking') / 100], uVig: uncropped ? [0, 0, 1] : [v('effects.vignette') / 100, v('effects.midpoint') / 100, v('effects.feather') / 100], uGrain: [v('effects.grain') / 100, 1 + v('effects.grainSize') / 25], uOut: [to.width, to.height] });

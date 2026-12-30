@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.0
+
+- AI masks can be found again. **Find it again** on a mask looks in another way each time, with another model, and the presets you use afterwards take the new mask. Undo brings back the one before. **Click to add**, **Click to remove**, **Paint more** and **Paint away** correct what is left. **Photo, Find AI masks and depth again** starts over for all chosen photos.
+- Fixed: after switching photos while a mask was being found, the next photo could get and keep the mask of the photo before. Photos that already have such a mask are put right with **Find AI masks and depth again**.
+- Masks of a photo you leave before they are ready are now finished in the background.
+- 100 presets, 37 of them new. **Retro** is a new category of 19: decades, instant film, home movies, video tape, toy cameras, old prints and more.
+- The preset you just used has a strength, from 0 to 150. Presets can be searched and marked as favorites, which follow to your other devices.
+- **Retro** in Effects: frames, dust and scratches, color shift and scan lines. A frame makes the photo a little smaller instead of covering it.
+- **Compare side by side** (Y): before and after with a line to drag.
+
 ## v0.4.0
 
 - A light source can stand behind something in the photo. Choose **Behind something** and click the person or thing: the program finds it, measures how far away it is and puts the light behind it. What is in front hides the light, its edges catch it, and rays are shadowed by it. **Depth of the light** moves it further away or closer. In the browser this works for photos whose depth the program has measured.

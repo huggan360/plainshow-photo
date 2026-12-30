@@ -58,7 +58,7 @@ export interface Host {
     online?: boolean;
     close?(): void;
     /** Finds a subject, sky and so on in the picture, or how far away everything is. Missing where no models can run. */
-    segment?(kind: AiKind, image: ImageBitmap, point: [number, number] | null, progress: (part: number, text: string) => void, signal: AbortSignal): Promise<Omit<Bitmap, 'version'>>;
+    segment?(kind: AiKind, image: ImageBitmap, point: [number, number] | null, progress: (part: number, text: string) => void, signal: AbortSignal, /** Counts up when another answer is wanted. */ way?: number): Promise<Omit<Bitmap, 'version'>>;
     /** Recognises what the photo is of, for the automatic light. Missing where no models can run. */
     scene?(image: ImageBitmap, progress: (part: number, text: string) => void, signal: AbortSignal): Promise<Kinds>;
 }

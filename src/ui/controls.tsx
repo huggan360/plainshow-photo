@@ -4,7 +4,7 @@ import { t } from './i18n.ts';
 import { curveTable } from '../core/render.ts';
 
 export function Slider({ label, value, min = -100, max = 100, step = 1, base = 0, track, onChange }: { label: string; value: number; min?: number; max?: number; step?: number; base?: number; track?: string; onChange: (value: number, done: boolean) => void }) {
-    const [typed, setTyped] = useState<string | null>(null), digits = step < 1 ? 2 : 0;
+    const [typed, setTyped] = useState<string | null>(null), digits = step >= 1 ? 0 : step >= .1 ? 1 : 2;
     const at = (v: number) => (v - min) / (max - min) * 100, low = Math.min(at(value), at(base));
     const finish = () => { if (typed !== null) { const n = Number(typed.replace(',', '.')); if (typed.trim() && Number.isFinite(n)) onChange(Math.min(max, Math.max(min, n)), true); } setTyped(null); };
     return (

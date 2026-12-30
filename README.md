@@ -18,7 +18,7 @@ Originals are never touched. An edit is a small recipe kept beside the photo, un
 - A file panel with the folders on the computer and in Cloud (in the program)
 - A view with only the picture, used when a photo is opened from the computer's file manager
 - Copy edits and choose what goes along, paste to many photos at once. AI masks are found again in each photo
-- 63 presets in nine categories with previews, and your own presets and categories. Icons show which use AI masks, depth, automatic light or effects
+- 100 presets in ten categories with previews, strength, search and favorites, and your own presets and categories. Icons show which use AI masks, depth, automatic light or effects
 - Every change is saved by itself. Edits to Cloud photos show up on other devices within seconds, and wait on the device while there is no connection
 - Save as JPEG, PNG or WebP on the computer or in Cloud
 

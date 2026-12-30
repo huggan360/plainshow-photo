@@ -48,20 +48,20 @@ const listeners = new Map<string, (part: number, text: string) => void>();
 Object.assign(window, { segmentProgress: ([job, part, text]: [string, number, string]) => listeners.get(job)?.(part, t(text)) });
 const id = (photo: Photo) => encodeURIComponent(photo.id);
 /** Sends the photo to a model on this computer and gives back its answer, `size` bytes. */
-async function model(kind: string, image: ImageBitmap, point: [number, number] | null, progress: (part: number, text: string) => void, signal: AbortSignal, size: number) {
+async function model(kind: string, image: ImageBitmap, point: [number, number] | null, progress: (part: number, text: string) => void, signal: AbortSignal, size: number, way = 0) {
     // The models look at a square; a mask is stretched back over the photo.
     const context = new OffscreenCanvas(1024, 1024).getContext('2d', { willReadFrequently: true })!, job = crypto.randomUUID();
     context.imageSmoothingQuality = 'high'; context.drawImage(image, 0, 0, 1024, 1024); image.close();
     const stop = () => void call('stop/' + job, 'x').catch(() => undefined);
     listeners.set(job, progress); signal.addEventListener('abort', stop);
     try {
-        const response = await call(`segment/${job}/${kind}/${point?.[0] ?? 0}/${point?.[1] ?? 0}`, new Blob([context.getImageData(0, 0, 1024, 1024).data]));
+        const response = await call(`segment/${job}/${kind}/${point?.[0] ?? 0}/${point?.[1] ?? 0}/${way}`, new Blob([context.getImageData(0, 0, 1024, 1024).data]));
         const data = new Uint8Array(await response.arrayBuffer());
         if (data.length !== size) throw new Error(t((JSON.parse(new TextDecoder().decode(data)) as { message: string }).message));
         return data;
     } finally { listeners.delete(job); signal.removeEventListener('abort', stop); }
 }
-const segment: Host['segment'] = async (kind, image, point, progress, signal) => ({ data: await model(kind, image, point, progress, signal, 1024 * 1024), width: 1024, height: 1024 });
+const segment: Host['segment'] = async (kind, image, point, progress, signal, way) => ({ data: await model(kind, image, point, progress, signal, 1024 * 1024, way), width: 1024, height: 1024 });
 const scene: Host['scene'] = async (image, progress, signal) => recognise(await model('scene', image, null, progress, signal, 512));
 const local: Host = {
     title: 'PlainShow Photo', places: ['copy', 'replace'], segment, scene,

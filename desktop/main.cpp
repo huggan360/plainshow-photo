@@ -295,10 +295,11 @@ int main(int argc, char **argv) {
       if (running.contains(id)) *running[id] = true;
       ok = true;
     }
-    if (what == "segment") { // segment/<job>/<kind>/<x>/<y>
+    if (what == "segment") { // segment/<job>/<kind>/<x>/<y>/<way>
       Segmenter::Job job;
       job.kind = path.value(2);
       job.point = {path.value(3).toDouble(), path.value(4).toDouble()};
+      job.way = std::max(0, path.value(5).toInt());
       job.picture = body;
       job.progress = [&, id](double part, QString text) {
         page->runJavaScript("window.segmentProgress?.(" + QString::fromUtf8(QJsonDocument(QJsonArray{id, part, text}).toJson(QJsonDocument::Compact)) + ")");

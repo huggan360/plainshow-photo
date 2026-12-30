@@ -12,6 +12,7 @@ public:
   struct Job {
     QString kind;            // subject, background, sky, object, depth or scene
     QPointF point;           // for objects, 0 to 1
+    int way = 0;             // counts up when the person asks for another answer
     QByteArray picture;      // RGBA, SIZE x SIZE, stretched to the square
     std::function<void(double, QString)> progress;
     std::function<void(QByteArray mask, QString error)> done; // one byte a pixel; 512 bytes for a scene

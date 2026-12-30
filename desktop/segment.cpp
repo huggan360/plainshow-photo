@@ -3,6 +3,7 @@
 #include <QtNetwork>
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <onnxruntime_cxx_api.h>
 #include <vector>
 #ifdef Q_OS_WIN
@@ -192,6 +193,100 @@ struct Segmenter::Models {
     return Plane(from, from + count);
   }
 
+  // The thing at a point. `way` 0 is the most likely answer, 1 the next one and so on.
+  // With `like`, a mask that was found otherwise, it looks inside its outline and takes the answer closest to it.
+  Plane object(const Job &job, QPointF at, int way, double from = 0, const Plane *like = nullptr) {
+    auto check = [&] { if (*job.stop) throw Stopped{}; };
+    fetch(ENCODER, job, from, from + (.5 - from) * .8);
+    fetch(DECODER, job, from + (.5 - from) * .8, .5);
+    auto key = QCryptographicHash::hash(job.picture, QCryptographicHash::Sha256);
+    if (key != seen) {
+      job.progress(.55, "Reading the photo");
+      auto &encoder = session(ENCODER);
+      check();
+      auto data = input(job.picture, N);
+      features = infer(encoder, data, N, &names);
+      seen = key;
+    }
+    check();
+    job.progress(.85, "Finding the object");
+    auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    std::vector<float> point = {float(at.x() * N), float(at.y() * N)}, label = {1};
+    float none[] = {0};
+    if (like) {
+      int left = N, top = N, right = -1, bottom = -1;
+      for (int y = 0; y < N; ++y) for (int x = 0; x < N; ++x) if ((*like)[size_t(y) * N + x] > .5f) {
+        left = std::min(left, x), right = std::max(right, x), top = std::min(top, y), bottom = std::max(bottom, y);
+      }
+      if (right > left && bottom > top) {
+        point.insert(point.begin(), {float(left), float(top), float(right), float(bottom)});
+        label.insert(label.begin(), {2, 3}); // the corners of a box
+      }
+    }
+    Plane before(256 * 256, 0.f);
+    const int64_t s2[] = {1, int64_t(label.size()), 2}, s1[] = {1, int64_t(label.size())}, s4[] = {1, 1, 256, 256}, s0[] = {1};
+    std::vector<const char *> in;
+    std::vector<Ort::Value> values;
+    for (size_t i = 0; i < features.size(); ++i) {
+      auto shape = features[i].GetTensorTypeAndShapeInfo().GetShape();
+      in.push_back(names[i].c_str());
+      values.push_back(Ort::Value::CreateTensor<float>(memory, features[i].GetTensorMutableData<float>(), features[i].GetTensorTypeAndShapeInfo().GetElementCount(), shape.data(), shape.size()));
+    }
+    for (auto name : {"point_coords", "point_labels", "mask_input", "has_mask_input"}) in.push_back(name);
+    values.push_back(Ort::Value::CreateTensor<float>(memory, point.data(), point.size(), s2, 3));
+    values.push_back(Ort::Value::CreateTensor<float>(memory, label.data(), label.size(), s1, 2));
+    values.push_back(Ort::Value::CreateTensor<float>(memory, before.data(), before.size(), s4, 4));
+    values.push_back(Ort::Value::CreateTensor<float>(memory, none, 1, s0, 1));
+    const char *out[] = {"masks", "iou_predictions"};
+    auto result = session(DECODER).Run({}, in.data(), values.data(), values.size(), out, 2);
+    auto shape = result[0].GetTensorTypeAndShapeInfo().GetShape();
+    auto score = result[1].GetTensorData<float>();
+    const int side = int(shape.back()), count = int(shape[1]);
+    // It gives several answers, from a part of the thing to all of it; the most likely one first.
+    std::vector<int> order(count);
+    std::iota(order.begin(), order.end(), 0);
+    std::vector<float> rank(score, score + count);
+    if (like) for (int i = 0; i < count; ++i) {
+      const float *one = result[0].GetTensorData<float>() + size_t(i) * side * side;
+      size_t both = 0, either = 0;
+      for (int y = 0; y < side; ++y) for (int x = 0; x < side; ++x) {
+        const bool a = one[size_t(y) * side + x] > 0, b = (*like)[size_t(y * N / side) * N + size_t(x * N / side)] > .5f;
+        both += a && b, either += a || b;
+      }
+      rank[size_t(i)] = either ? float(both) / float(either) : 0;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rank[size_t(a)] > rank[size_t(b)]; });
+    const int best = order[size_t(way % count)];
+    auto mask = enlarge(result[0].GetTensorData<float>() + size_t(best) * side * side, side);
+    soften(mask);
+    follow(mask, job.picture, 6);
+    return mask;
+  }
+  // A point well inside a mask, for the object model to start from.
+  static QPointF inside(const Plane &mask) {
+    auto wide = average(mask, 40);
+    const size_t at = size_t(std::max_element(wide.begin(), wide.end()) - wide.begin());
+    return {(double(at % N) + .5) / N, (double(at / N) + .5) / N};
+  }
+  Plane subject(const Job &job, bool light) {
+    auto check = [&] { if (*job.stop) throw Stopped{}; };
+    const auto &file = light ? LIGHT : SUBJECT;
+    fetch(file, job, 0, .4);
+    job.progress(.45, "Finding the subject");
+    auto &model = session(file);
+    check();
+    auto data = input(job.picture, N, light);
+    auto mask = floats(infer(model, data, N).at(light ? 0 : model.GetOutputCount() - 1));
+    check();
+    if (mask.size() != size_t(N) * N) throw Problem{"The model gave an unexpected answer."};
+    if (light) {
+      const auto [low, high] = std::minmax_element(mask.begin(), mask.end());
+      const float from = *low, range = std::max(*high - from, 1e-4f);
+      for (auto &v : mask) v = (v - from) / range;
+    } else if (std::any_of(mask.begin(), mask.end(), [](float v) { return v < -.01f || v > 1.01f; })) soften(mask);
+    return mask;
+  }
+
   Plane find(const Job &job) {
     auto check = [&] { if (*job.stop) throw Stopped{}; };
     if (job.kind == "sky") {
@@ -204,7 +299,7 @@ struct Segmenter::Models {
       check();
       job.progress(.9, "Following the edges");
       follow(mask, job.picture, 12);
-      return mask;
+      return job.way % 2 ? object(job, inside(mask), 0, .45, &mask) : mask;
     }
     if (job.kind == "depth") { // 1 is near, 0 far away
       fetch(DEPTH, job, 0, .5);
@@ -244,62 +339,16 @@ struct Segmenter::Models {
       for (auto &v : seen) v = v / most / 2 + .5f;
       return seen;
     }
-    if (job.kind == "object") {
-      fetch(ENCODER, job, 0, .4);
-      fetch(DECODER, job, .4, .5);
-      auto key = QCryptographicHash::hash(job.picture, QCryptographicHash::Sha256);
-      if (key != seen) {
-        job.progress(.55, "Reading the photo");
-        auto &encoder = session(ENCODER);
-        check();
-        auto data = input(job.picture, N);
-        features = infer(encoder, data, N, &names);
-        seen = key;
-      }
-      check();
-      job.progress(.85, "Finding the object");
-      auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-      float point[] = {float(job.point.x() * N), float(job.point.y() * N)}, label[] = {1}, none[] = {0};
-      Plane before(256 * 256, 0.f);
-      const int64_t s2[] = {1, 1, 2}, s1[] = {1, 1}, s4[] = {1, 1, 256, 256}, s0[] = {1};
-      std::vector<const char *> in;
-      std::vector<Ort::Value> values;
-      for (size_t i = 0; i < features.size(); ++i) {
-        auto shape = features[i].GetTensorTypeAndShapeInfo().GetShape();
-        in.push_back(names[i].c_str());
-        values.push_back(Ort::Value::CreateTensor<float>(memory, features[i].GetTensorMutableData<float>(), features[i].GetTensorTypeAndShapeInfo().GetElementCount(), shape.data(), shape.size()));
-      }
-      for (auto name : {"point_coords", "point_labels", "mask_input", "has_mask_input"}) in.push_back(name);
-      values.push_back(Ort::Value::CreateTensor<float>(memory, point, 2, s2, 3));
-      values.push_back(Ort::Value::CreateTensor<float>(memory, label, 1, s1, 2));
-      values.push_back(Ort::Value::CreateTensor<float>(memory, before.data(), before.size(), s4, 4));
-      values.push_back(Ort::Value::CreateTensor<float>(memory, none, 1, s0, 1));
-      const char *out[] = {"masks", "iou_predictions"};
-      auto result = session(DECODER).Run({}, in.data(), values.data(), values.size(), out, 2);
-      auto shape = result[0].GetTensorTypeAndShapeInfo().GetShape();
-      auto score = result[1].GetTensorData<float>();
-      const int side = int(shape.back()), best = int(std::max_element(score, score + shape[1]) - score);
-      auto mask = enlarge(result[0].GetTensorData<float>() + size_t(best) * side * side, side);
-      soften(mask);
-      follow(mask, job.picture, 6);
-      return mask;
+    if (job.kind == "object") return object(job, job.point, job.way);
+    // The exact model needs about 7 GB while it works. Asked again, each next way is another model.
+    const bool scarce = freeMemory() < qint64(9) << 30;
+    const int way = job.way % (scarce ? 2 : 3);
+    auto mask = subject(job, scarce || way > 0);
+    check();
+    if (way == (scarce ? 1 : 2)) {
+      const auto first = mask;
+      mask = object(job, inside(first), 0, .45, &first);
     }
-    // The exact model needs about 7 GB while it works.
-    const bool light = freeMemory() < qint64(9) << 30;
-    const auto &file = light ? LIGHT : SUBJECT;
-    fetch(file, job, 0, .4);
-    job.progress(.45, "Finding the subject");
-    auto &model = session(file);
-    check();
-    auto data = input(job.picture, N, light);
-    auto mask = floats(infer(model, data, N).at(light ? 0 : model.GetOutputCount() - 1));
-    check();
-    if (mask.size() != size_t(N) * N) throw Problem{"The model gave an unexpected answer."};
-    if (light) {
-      const auto [low, high] = std::minmax_element(mask.begin(), mask.end());
-      const float from = *low, range = std::max(*high - from, 1e-4f);
-      for (auto &v : mask) v = (v - from) / range;
-    } else if (std::any_of(mask.begin(), mask.end(), [](float v) { return v < -.01f || v > 1.01f; })) soften(mask);
     if (job.kind == "background") for (auto &v : mask) v = 1 - v;
     return mask;
   }
