@@ -85,6 +85,32 @@ export function autoFocus(depth: { data: Uint8Array; width: number; height: numb
     let sum = 0; for (let i = 255; i >= 0; i--) { sum += bins[i]; if (sum >= n * .1) return i / 255; } return .8;
 }
 
+type Map8 = { data: Uint8Array; width: number; height: number };
+/**
+ * How close a light is that stands right behind the thing at `point`, 0 to 100. `object` is that thing's
+ * mask; without one, it is what hangs together with the point in depth.
+ */
+export function behind(depth: Map8, object: Map8 | null, point: [number, number]): number {
+    const S = 128, at = (m: Map8, x: number, y: number) => m.data[Math.min(m.height - 1, Math.floor((y + .5) / S * m.height)) * m.width + Math.min(m.width - 1, Math.floor((x + .5) / S * m.width))];
+    const far = new Uint8Array(S * S), inside = new Uint8Array(S * S), px = clamp(Math.floor(point[0] * S), 0, S - 1), py = clamp(Math.floor(point[1] * S), 0, S - 1); let count = 0;
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) { far[y * S + x] = at(depth, x, y); if (object && at(object, x, y) > 127) { inside[y * S + x] = 1; count++; } }
+    const next = (i: number) => [i % S ? i - 1 : -1, i % S < S - 1 ? i + 1 : -1, i - S, i + S].filter((k) => k >= 0 && k < S * S);
+    if (count < 6) { // no mask, or an empty one
+        inside.fill(0); const first = py * S + px, list = [first]; inside[first] = 1;
+        for (let i = 0; i < list.length; i++) for (const k of next(list[i])) if (!inside[k] && Math.abs(far[k] - far[list[i]]) < 7 && Math.abs(far[k] - far[first]) < 40) { inside[k] = 1; list.push(k); }
+    }
+    const part = (list: number[], k: number) => list.sort((a, b) => a - b)[Math.min(list.length - 1, Math.floor(list.length * k))];
+    // The edge itself is a mix of both sides: only the inner part says how close the thing is.
+    const all = [...inside.keys()].filter((i) => inside[i]), inner = all.filter((i) => next(i).every((k) => inside[k])), own = part((inner.length > 5 ? inner : all).map((i) => far[i]), .08);
+    // What it is part of, holds or stands on is hardly further away, and covers the light too. So the light goes
+    // where there is least: into the gap between that and the background.
+    const xs = all.map((i) => i % S), ys = all.map((i) => Math.floor(i / S)), [x0, x1, y0, y1] = [part(xs, 0) - 20, part(xs, 1) + 20, part(ys, 0) - 20, part(ys, 1) + 20], bins = new Float32Array(256);
+    for (let y = Math.max(0, y0); y <= Math.min(S - 1, y1); y++) for (let x = Math.max(0, x0); x <= Math.min(S - 1, x1); x++) bins[far[y * S + x]]++;
+    let best = own - 8, least = Infinity;
+    for (let d = own - 8; d >= Math.max(2, own - 80); d--) { let n = 0; for (let k = -12; k <= 12; k++) n += (bins[d + k] ?? 0) * (13 - Math.abs(k)) * (d + k < own ? 1 : 0); if (n < least) { least = n; best = d; } }
+    return Math.round(clamp(best, 0, 255) / 2.55 * 2) / 2;
+}
+
 export type Mood = 'golden' | 'dream' | 'night' | 'film' | 'mist' | 'depth';
 /** Which moods need a depth map to show anything of their own. */
 export const DEEP: ReadonlySet<Mood> = new Set(['mist', 'depth']);

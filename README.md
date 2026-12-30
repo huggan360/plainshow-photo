@@ -10,7 +10,7 @@ Originals are never touched. An edit is a small recipe kept beside the photo, un
 ## What it does
 
 - Light, color, presence, tone curve, color mixer, color grading, detail, lens, effects, crop, straighten, perspective, healing and cloning
-- Effects: up to six light sources in any color with glow and rays, bloom, stars, dream glow, light leaks, and (made in the program) mist, depth blur and light that follow how far away things are
+- Effects: up to six light sources in any color with glow and rays, in front of everything or behind something you click in the photo, bloom, stars, dream glow, light leaks, and (made in the program) mist, depth blur and light that follow how far away things are
 - Automatic light, for one photo or many: the program recognises what the photo is of (a portrait, a night street, snow, fog and so on) and sets light and color the way that scene asks for. In the browser it goes by the photo's light and colors
 - Masks: subject, sky, background and object (AI, in the program), brush, linear and radial gradients, color and luminance ranges, which can be added, subtracted and intersected. Settings come before the mask is made, and gradients and healing spots can be moved and reshaped afterwards
 - RAW files, developed from the sensor's data, with a RAW mark on them

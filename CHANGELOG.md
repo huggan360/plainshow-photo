@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.0
+
+- A light source can stand behind something in the photo. Choose **Behind something** and click the person or thing: the program finds it, measures how far away it is and puts the light behind it. What is in front hides the light, its edges catch it, and rays are shadowed by it. **Depth of the light** moves it further away or closer. In the browser this works for photos whose depth the program has measured.
+- Light on the scene from a light behind something falls on what is further away, not on the front of the subject.
+- Depth blur, mist and lights follow leaves, hair and other fine outlines much more closely.
+
 ## v0.3.0
 
 - Automatic light understands the photo. A model on the computer recognises what it is of, among 21 kinds of scene, and light, white balance, presence and noise reduction follow from that: snow stays white, night stays night, fog keeps its veil, a sunset stays warm, and a portrait is measured on the skin. The program says which scene it saw. Color and presence you have set yourself are left alone. In the browser it goes by the photo's light and colors.

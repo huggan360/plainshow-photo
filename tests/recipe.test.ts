@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { guess, mostly, recognise, taste } from '../src/core/scene.ts';
 import type { Kinds, Scene } from '../src/core/scene.ts';
 import { DESCRIBED, SCENES } from '../src/core/scenes.data.ts';
-import { autoFocus, autoLight, brightest, joinPresets, levels, mood } from '../src/core/auto.ts';
+import { autoFocus, behind, autoLight, brightest, joinPresets, levels, mood } from '../src/core/auto.ts';
 import { fromSource, LOCAL, toSource } from '../src/core/render.ts';
 import { CATEGORIES, LOOKS } from '../src/ui/presets.ts';
 import { copy, empty, get, isEdited, lamps, look, merge, paste, pendingAi, same, set, strength, usesDepth, withAi, withLamps } from '../src/core/recipe.ts';
@@ -128,4 +128,15 @@ test('one light from before looks as it did, and the first steps are faint', () 
     const old = lamps(set(empty(), { 'fx.sun': 50, 'fx.sunPoint': [.2, .3], 'fx.sunWarm': 70 })); assert.equal(old.length, 1); assert.deepEqual([old[0].x, old[0].y], [.2, .3]); assert.ok(Math.abs(strength(old[0].glow) - .5) < .02);
     assert.ok(strength(1) < .0001 && strength(10) < .01 && strength(100) === 1); assert.deepEqual(lamps(empty()), []);
     const now = set(set(empty(), { 'fx.sun': 50 }), withLamps([old[0], { ...old[0], x: .8 }])); assert.equal(lamps(now).length, 2); assert.equal(now.settings['fx.sun'], undefined); assert.equal(usesDepth(set(empty(), withLamps([{ ...old[0], scene: 5 }]))), true);
+});
+test('a light stands right behind what is pointed at', () => {
+    // A person (200) in front of a tree (120) and a sky (20), on ground that comes closer.
+    const w = 160, h = 120, map = (f: (x: number, y: number) => number) => ({ data: Uint8Array.from({ length: w * h }, (_, i) => f(i % w, Math.floor(i / w))), width: w, height: h });
+    const person = (x: number, y: number) => x > 60 && x < 90 && y > 30, tree = (x: number, y: number) => x > 110 && x < 140 && y > 20, depth = map((x, y) => (person(x, y) ? 200 : tree(x, y) ? 120 : 20));
+    const at = (d: number) => d / 2.55, one = behind(depth, map((x, y) => (person(x, y) ? 255 : 0)), [.47, .6]), two = behind(depth, null, [.78, .6]);
+    assert.ok(one < at(200) && one > at(120), String(one)); // the person covers it, the tree does not
+    assert.ok(two < at(120) && two > at(20), String(two));
+    assert.equal(Math.abs(behind(depth, null, [.47, .6]) - one) < 3, true); // the depth alone finds the same
+    assert.ok(behind(map(() => 90), null, [.5, .5]) < at(90)); // nothing stands out
+    const lit = (deep?: number) => usesDepth(set(empty(), withLamps([{ x: .5, y: .5, glow: 40, size: 30, hue: 0, sat: 0, rays: 0, length: 0, scene: 0, deep }]))); assert.deepEqual([lit(), lit(50)], [false, true]);
 });

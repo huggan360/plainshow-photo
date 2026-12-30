@@ -511,5 +511,13 @@
  "Food": "Mat",
  "Close-up": "Närbild",
  "Animal": "Djur",
- "Document": "Dokument"
+ "Document": "Dokument",
+ "In front": "Framför",
+ "Behind something": "Bakom något",
+ "Choose another object": "Välj ett annat objekt",
+ "Depth of the light": "Ljusets djup",
+ "Far away": "Långt bort",
+ "Click what the light should be behind.": "Klicka på det som ljuset ska vara bakom.",
+ "Light {n} is behind it now.": "Ljus {n} är bakom det nu.",
+ "Up close": "Nära"
 }

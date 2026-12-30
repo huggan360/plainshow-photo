@@ -511,5 +511,13 @@
  "Food": "Eten",
  "Close-up": "Close-up",
  "Animal": "Dier",
- "Document": "Document"
+ "Document": "Document",
+ "In front": "Ervoor",
+ "Behind something": "Ergens achter",
+ "Choose another object": "Ander object kiezen",
+ "Depth of the light": "Diepte van het licht",
+ "Far away": "Ver weg",
+ "Click what the light should be behind.": "Klik op waar het licht achter moet staan.",
+ "Light {n} is behind it now.": "Licht {n} staat er nu achter.",
+ "Up close": "Dichtbij"
 }

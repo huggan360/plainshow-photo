@@ -4,7 +4,7 @@ import { exifOf, withExif } from '../core/exif.ts';
 import { isRaw } from '../core/raw.ts';
 import type { RawInfo } from '../core/raw.ts';
 import { aiParts, COLORS, copy, DEFAULTS, DEPTH_MAP, empty, get, GROUPS, isAi, isEdited, lamps, look as wear, MAX_LAMPS, merge, paste, pendingAi, same, set, usesDepth, withAi, withLamps } from '../core/recipe.ts';
-import { autoFocus, autoLight, brightest, mood } from '../core/auto.ts';
+import { autoFocus, autoLight, behind, brightest, mood } from '../core/auto.ts';
 import { mostly, SCENE_NAMES } from '../core/scene.ts';
 import type { Kinds } from '../core/scene.ts';
 import type { AiKind, Clip, GroupId, Json, Lamp, Mask, MaskKind, MaskPart, Recipe, Settings } from '../core/recipe.ts';
@@ -25,7 +25,7 @@ import type { Stroke } from './images.ts';
 
 type Tool = 'edit' | 'presets' | 'fx' | 'crop' | 'heal' | 'mask';
 /** Something placed on the picture with a click or a drag. */
-type Spotting = 'sun' | 'focus' | 'effects' | 'blur';
+type Spotting = 'sun' | 'behind' | 'focus' | 'effects' | 'blur';
 type Job = { id: string; text: string; part: number; stop: () => void };
 const VIGNETTE = ['effects.vignette', 'effects.midpoint', 'effects.feather', 'effects.shape', 'effects.center'];
 const uid = () => crypto.randomUUID().slice(0, 13);
@@ -237,6 +237,8 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     const kindsHere = photo && sceneOf?.key === photoKey(photo) ? sceneOf.kinds : null;
     // The previews of presets with automatic light need it too.
     useEffect(() => { if (tool === 'presets' && ready && photo && renderer.current) void recogniseScene(photo, () => renderer.current!.pixels(empty(), { max: 768 })).then((kinds) => { if (kinds) setSceneOf({ key: photoKey(photo), kinds }); }); }, [tool, ready, photo, recogniseScene]);
+    /** Measures how far away everything is, once at a time. */
+    const measuring = useRef<Promise<void> | null>(null), measure = useCallback(() => measuring.current ??= segment({ id: DEPTH_MAP, kind: 'depth', shape: {} }).finally(() => { measuring.current = null; }), [segment]);
     const asked = useRef(new Set<string>()), searching = useRef(new Set<string>());
     useEffect(() => {
         if (!ready || !photo) return; const here = photo.id + photo.version;
@@ -249,8 +251,8 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
         }
         const depth = aiParts(recipe).find((x) => x.kind === 'depth'), key = DEPTH_MAP + here;
         if (depth && depth.computedFor !== photo.version && bitmaps.current.has(DEPTH_MAP)) { const h = history.current, ids = new Set([DEPTH_MAP]); change(withAi(live.current, ids, photo.version), false); h.list[h.at] = withAi(h.list[h.at], ids, photo.version); }
-        else if (depth && host.segment && !bitmaps.current.has(DEPTH_MAP) && !asked.current.has(key)) { asked.current.add(key); void segment({ id: DEPTH_MAP, kind: 'depth', shape: {} }); }
-    }, [ready, recipe, photo, segment, settle]);
+        else if (depth && host.segment && !bitmaps.current.has(DEPTH_MAP) && !asked.current.has(key)) { asked.current.add(key); void measure(); }
+    }, [ready, recipe, photo, segment, measure, settle]);
 
     // ---- masks
     const list = Object.values(recipe.masks).sort((a, b) => a.order - b.order), active = mask ? recipe.masks[mask] : undefined;
@@ -275,9 +277,24 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     const source = (p: [number, number]) => toSource(uncropped ? set(live.current, { 'geometry.crop': [0, 0, 1, 1] }) : live.current, size[0], size[1], ...p);
     const setShape = (d: { id: string; part: string }, shape: Settings, done: boolean) => { const m = live.current.masks[d.id]; if (m) putMask({ ...m, parts: m.parts.map((p) => (p.id === d.part ? { ...p, shape } : p)) }, done); };
     const putLamp = (i: number, next: Partial<Lamp>, done = true) => put(withLamps(lamps(live.current).map((l, k) => (k === i ? { ...l, ...next } : l))), done), pickLamp = (i: number) => { lampNow.current = i; setLampAt(i); };
+    /** Puts the light behind what is at this point: the object model says what it is, the depth model how close. */
+    const putBehind = async (point: [number, number]) => {
+        if (!photo || !renderer.current || point.some((n) => n < 0 || n > 1)) return; const lamp = lampNow.current, many = lamps(live.current).length, turn = loading.current, stop = new AbortController(), id = 'behind' + uid(); let object: Omit<Bitmap, 'version'> | null = null;
+        const step = (part: number, text: string) => setJobs((all) => all.map((j) => (j.id === id ? { ...j, part, text } : j)));
+        if (!bitmaps.current.has(DEPTH_MAP) && host.segment) await measure();
+        const depth = bitmaps.current.get(DEPTH_MAP); if (turn !== loading.current || !depth) return;
+        if (host.segment) {
+            setJobs((all) => [...all, { id, text: t('Finding the object'), part: 0, stop: () => stop.abort() }]);
+            // Without the object, the depth around the point still tells it.
+            try { object = await host.segment('object', await createImageBitmap(renderer.current.pixels(empty(), { max: 1536 })), point, step, stop.signal); } catch { object = null; } finally { setJobs((all) => all.filter((j) => j.id !== id)); }
+        }
+        if (stop.signal.aborted || turn !== loading.current || lamps(live.current).length !== many) return;
+        putLamp(lamp, { deep: behind(depth, object, point) }); say(t('Light {n} is behind it now.', { n: lamp + 1 }));
+    };
     const spot = (what: Spotting, p: [number, number], done: boolean) => {
         const inside = p.map((n) => Math.round(Math.min(1, Math.max(0, n)) * 1000) / 1000), s = source(p).map((n) => Math.round(Math.min(1.2, Math.max(-.2, n)) * 1000) / 1000);
         if (what === 'sun') putLamp(lampNow.current, { x: s[0], y: s[1] }, done);
+        else if (what === 'behind') return; // a click, see putBehind
         else if (what === 'focus') { const map = bitmaps.current.get(DEPTH_MAP); if (!map) return; const at = (n: number, size: number) => Math.min(size - 1, Math.max(0, Math.floor(n * size))); put({ 'fx.focus': Math.round(map.data[at(s[1], map.height) * map.width + at(s[0], map.width)] / 2.55) }, done); }
         else put({ [what + '.center']: inside }, done);
     };
@@ -290,6 +307,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     };
     const down = (e: Pointer<HTMLElement>) => {
         if (!ready || e.button > 1) return; const p = at(e), s = source(p); e.currentTarget.setPointerCapture(e.pointerId);
+        if (spotting === 'behind' && e.button === 0) { setSpotting(null); void putBehind(source(p)); return; }
         if (spotting && e.button === 0) { drag.current = { from: p, id: spotting, part: '', start: [], grip: 'spot' }; spot(spotting, p, false); return; }
         const painting = tool === 'mask' && !placing && active?.parts.at(-1)?.kind === 'brush';
         if (e.button === 1 || calm || (tool === 'mask' && !placing && !painting)) { drag.current = { from: [e.clientX, e.clientY], id: '', part: '', start: [...pan], grip: 'pan' }; return; }
@@ -551,7 +569,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
                     <div className={`pe-picture pe-picture--${calm ? 'edit' : tool}`} style={{ width: cw, height: ch, transform: `translate(${pan[0]}px, ${pan[1]}px)`, visibility: ready ? 'visible' : 'hidden' }} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onPointerLeave={() => setCursor(null)} onDoubleClick={(e) => { if (calm && !spotting) zoomTo(zoom === 1 ? Math.max(2, 1 / fit) : 1, [e.clientX, e.clientY]); }}>
                         <canvas ref={canvas} />
                         {uncropped && <div className="pe-crop" style={{ left: `${crop[0] * 100}%`, top: `${crop[1] * 100}%`, width: `${crop[2] * 100}%`, height: `${crop[3] * 100}%` }}>{['move', 'nw', 'ne', 'sw', 'se', 'n', 's', 'w', 'e'].map((g) => <i key={g} className={`pe-crop__${g}`} onPointerDown={(e) => { e.stopPropagation(); e.currentTarget.parentElement!.parentElement!.setPointerCapture(e.pointerId); drag.current = { from: at(e), id: '', part: '', start: crop, grip: 'crop-' + g }; }} />)}</div>}
-                        {ready && !before && tool === 'fx' && lights.map((l, i) => { const [x, y] = fromSource(shown, size[0], size[1], l.x, l.y); return x > -.02 && x < 1.02 && y > -.02 && y < 1.02 && <button type="button" key={i} className={`pe-lamp${i === lampHere ? ' is-active' : ''}${l.off ? ' is-off' : ''}`} aria-label={t('Drag the light')} title={t('Drag the light')} style={{ left: `${x * 100}%`, top: `${y * 100}%`, '--light': lightColor(l) } as never} onPointerDown={(e) => { if (e.button) return; e.stopPropagation(); pickLamp(i); e.currentTarget.parentElement!.setPointerCapture(e.pointerId); drag.current = { from: at(e), id: 'sun', part: '', start: [], grip: 'spot' }; }} />; })}
+                        {ready && !before && tool === 'fx' && lights.map((l, i) => { const [x, y] = fromSource(shown, size[0], size[1], l.x, l.y); return x > -.02 && x < 1.02 && y > -.02 && y < 1.02 && <button type="button" key={i} className={`pe-lamp${i === lampHere ? ' is-active' : ''}${l.off ? ' is-off' : ''}${l.deep !== undefined ? ' is-behind' : ''}`} aria-label={t('Drag the light')} title={t('Drag the light')} style={{ left: `${x * 100}%`, top: `${y * 100}%`, '--light': lightColor(l) } as never} onPointerDown={(e) => { if (e.button) return; e.stopPropagation(); pickLamp(i); e.currentTarget.parentElement!.setPointerCapture(e.pointerId); drag.current = { from: at(e), id: 'sun', part: '', start: [], grip: 'spot' }; }} />; })}
                         {ready && !before && tool === 'mask' && active && !placing && <Shapes parts={active.parts} picture={picture} onShape={(part, shape, done) => {
                             if (part.kind !== 'object' || !done) { setShape({ id: active.id, part: part.id }, shape, done); return; }
                             // Another object is a new search, under a new name so undo finds the old one.
@@ -563,7 +581,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
                     {!photo && !error && <div className="pe-start"><i className="bx bx-images" /><h1>{t('Open a photo')}</h1>{host.open ? <><p>{t('Choose a photo or a folder, or drop them here.')}</p><div className="pe-start__acts"><button type="button" className="ps-btn ps-btn--primary" onClick={() => void openMore()}><i className="bx bx-image-add" />{t('Open photos')}</button><button type="button" className="ps-btn" onClick={() => void openMore(true)}><i className="bx bx-folder-open" />{t('Open folder')}</button>{host.cloud && <button type="button" className="ps-btn" onClick={host.cloud}><i className="bx bx-cloud" />{t('Photos in Cloud')}</button>}</div>{host.asViewer && <button type="button" className="ps-btn ps-btn--ghost ps-btn--sm" onClick={() => void viewer()}>{t('Use as picture viewer')}</button>}</> : <p>{t('Open a photo to start.')}</p>}</div>}
                     {only && photo && <div className="pe-look" onPointerDown={(e) => e.stopPropagation()}>{T('bx-chevron-left', 'Previous photo', () => near(-1), false, index < 1)}<span>{index + 1} / {photos.length}</span>{T('bx-chevron-right', 'Next photo', () => near(1), false, index >= photos.length - 1)}<span className="pe-sep" />{T('bx-zoom-out', 'Zoom out', () => zoomTo(zoom / 1.4), false, zoom <= 1)}{T('bx-zoom-in', 'Zoom in', () => zoomTo(zoom * 1.4))}<span className="pe-sep" />{T(full ? 'bx-exit-fullscreen' : 'bx-fullscreen', 'Full screen', fullScreen, full)}</div>}
                     {error && <div className="pe-error" role="alert"><i className="bx bx-error-circle" /><span>{error}</span><button type="button" className="pe-tool" aria-label={t('Close')} onClick={() => setError('')}><i className="bx bx-x" /></button></div>}
-                    {placing && <div className="pe-hint">{t({ brush: 'Paint over the area.', linear: 'Drag across the photo.', radial: 'Drag out from the middle.', color: placing.part ? 'Click a color in the photo.' : 'Click a color in the photo, or set the range by hand.', luminance: 'Set the range, then create the mask.', object: 'Click the object.' }[placing.kind as string] ?? '')}</div>}{spotting && <div className="pe-hint">{t({ sun: 'Click or drag where the light comes from.', focus: depthMap ? 'Click what should be sharp.' : 'Measuring the depth', effects: 'Click where the middle of the vignette should be.', blur: 'Click where the photo should stay sharp.' }[spotting])}</div>}{before && <div className="pe-hint">{t('Before')}</div>}
+                    {placing && <div className="pe-hint">{t({ brush: 'Paint over the area.', linear: 'Drag across the photo.', radial: 'Drag out from the middle.', color: placing.part ? 'Click a color in the photo.' : 'Click a color in the photo, or set the range by hand.', luminance: 'Set the range, then create the mask.', object: 'Click the object.' }[placing.kind as string] ?? '')}</div>}{spotting && <div className="pe-hint">{t({ sun: 'Click or drag where the light comes from.', behind: 'Click what the light should be behind.', focus: depthMap ? 'Click what should be sharp.' : 'Measuring the depth', effects: 'Click where the middle of the vignette should be.', blur: 'Click where the photo should stay sharp.' }[spotting])}</div>}{before && <div className="pe-hint">{t('Before')}</div>}
                 </main>
                 {!only && panel && photo && <><Grip side="right" width={panelWidth} usual={300} onWidth={setPanelWidth} /><aside className="pe-panel" aria-label={t('Edits')}>
                     <Histogram data={histogram} />
@@ -583,6 +601,8 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
                                 {lights.length > 0 && <ul className="pe-masks pe-lamps">{lights.map((l, i) => <li key={i} className={i === lampHere ? 'is-active' : ''}><button type="button" onClick={() => pickLamp(i)}><span className="pe-lamps__color" style={{ background: lightColor(l) }} />{t('Light {n}', { n: i + 1 })}</button>{T(l.off ? 'bx-hide' : 'bx-show', 'Show light', () => putLamp(i, { off: !l.off }))}{T('bx-duplicate', 'Duplicate light', () => addLamp(l))}{T('bx-trash', 'Delete light', () => { put(withLamps(lights.filter((_, k) => k !== i))); pickLamp(Math.max(0, i - 1)); })}</li>)}</ul>}
                                 <button type="button" className="ps-btn ps-btn--sm" disabled={!ready} onClick={() => addLamp()}><i className="bx bx-plus" />{t('Add a light')}</button>
                                 {light && <><p className="pe-sub">{t('Light {n}', { n: lampHere + 1 })}</p><div className="pe-row">{place('sun', 'Place the light')}<button type="button" className="ps-btn ps-btn--ghost ps-btn--sm" onClick={() => { const [x, y] = brightest(bare0()); putLamp(lampHere, { x, y }); }}><i className="bx bx-search-alt" />{t('Find it')}</button></div>
+                                    {deep && <><div className="pe-tabs"><button type="button" aria-pressed={light.deep === undefined && spotting !== 'behind'} onClick={() => { setSpotting(null); if (light.deep !== undefined) putLamp(lampHere, { deep: undefined }); }}>{t('In front')}</button><button type="button" aria-pressed={light.deep !== undefined || spotting === 'behind'} onClick={() => { setSpotting(spotting === 'behind' ? null : 'behind'); if (host.segment && !depthMap) void measure(); }}>{t('Behind something')}</button></div>
+                                        {light.deep !== undefined && <><div className="pe-row">{place('behind', 'Choose another object')}</div><Slider label={t('Depth of the light')} min={0} max={100} step={.5} base={light.deep} value={light.deep} onChange={(v, done) => putLamp(lampHere, { deep: v }, done)} /><div className="pe-ends"><span>{t('Far away')}</span><span>{t('Up close')}</span></div></>}</>}
                                     {B('glow', 'Glow')}{B('size', 'Size')}{B('rays', 'Light rays')}{light.rays > 0 && B('length', 'Ray length')}{deep && B('scene', 'Light on the scene')}
                                     <p className="pe-sub">{t('Color of the light')}</p><div className="pe-swatches">{LIGHTS.map(([name, hue, sat]) => <button type="button" key={name} title={t(name)} aria-label={t(name)} aria-pressed={light.hue === hue && light.sat === sat} style={{ background: lightColor({ hue, sat }) }} onClick={() => putLamp(lampHere, { hue, sat })} />)}</div>
                                     {B('hue', 'Hue', { max: 360, track: WHEEL })}{B('sat', 'Color strength', { track: `linear-gradient(90deg,#fff,hsl(${light.hue} 100% 55%))` })}</>}</Section>

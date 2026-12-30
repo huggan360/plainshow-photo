@@ -5,6 +5,9 @@ pc
 await until('the editor', () => q('.pe-picture')?.style.visibility === 'visible'); q('[aria-label="Effects (G)"]').click(); await until('mist can be changed here', () => qa('.pe-section').some((e) => e.textContent.startsWith('Mist'))); return 'mist can be changed';
 ----
 pc
+const tab = () => text('.pe-tabs button', 'Behind something'); if (!tab()) { text('.ps-btn', 'Add a light').click(); await until('the light', tab); } tab().click(); await until('hint', () => q('.pe-hint')); const c = q('.pe-picture canvas'), r = c.getBoundingClientRect(), o = { bubbles: true, pointerId: 1, button: 0, buttons: 1, clientX: r.left + r.width * .51, clientY: r.top + r.height * .6 }; c.dispatchEvent(new PointerEvent('pointerdown', o)); c.dispatchEvent(new PointerEvent('pointerup', o)); const v = await until('depth', () => qa('input[type=range]').find((e) => e.getAttribute('aria-label') === 'Depth of the light')?.value); if (v < 15 || v > 64) throw Error('depth ' + v); text('.pe-tabs button', 'In front').click(); return 'light behind the hiker without the object model, ' + v;
+----
+pc
 qa('.pe-thumb')[1].click(); await wait(300); await until('the other', () => q('.pe-bar__name').textContent.includes('p274') && q('.pe-picture').style.visibility === 'visible'); if (qa('.pe-section').some((e) => e.textContent.startsWith('Mist'))) throw Error('offers depth without a map'); q('[aria-label="Presets (P)"]').click(); await wait(100); for (const x of qa('.pe-presets .pe-section > header > button[aria-expanded=false]')) x.click(); (await until('City lights', () => text('.pe-preset__use', 'City lights'))).click(); await wait(900); if (q('.pe-error')) throw Error(q('.pe-error').textContent); await until('previews', () => qa('.pe-preset__look img').length === qa('.pe-preset').length); return qa('.pe-preset').length + ' presets with previews, note: ' + q('.pe-presets .pe-help').textContent;
 ----
 pc

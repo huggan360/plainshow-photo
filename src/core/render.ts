@@ -1,7 +1,7 @@
 import { COLORS, DEPTH_MAP, get, lamps, lampSize, MAX_LAMPS, strength } from './recipe.ts';
 import type { Lamp, Mask, MaskPart, Recipe, Settings } from './recipe.ts';
 import { BLUR, DEVELOP, FINISH, INPUT, MASK, VERTEX } from './shaders.ts';
-import { BRIGHT, DEPTH, GLOW } from './fx.ts';
+import { BRIGHT, DEPTH, GLOW, REFINE } from './fx.ts';
 import { autoFocus } from './auto.ts';
 
 /** Local adjustments, in the order the shader reads them, with their slider range. */
@@ -226,6 +226,15 @@ export class Renderer {
         return texture;
     }
 
+    /** The depth map with its outlines on the photo's own; made once for a photo. */
+    private depthOf(bitmap: { data: Uint8Array; width: number; height: number; version: string }) {
+        const id = DEPTH_MAP + ' fine', old = this.shapes.get(id), rough = this.shape(DEPTH_MAP, bitmap), s = this.source!, gl = this.gl; if (old?.version === bitmap.version) return old.texture;
+        if (old) gl.deleteTexture(old.texture);
+        const k = Math.min(1, 2048 / Math.max(s.width, s.height)), to = this.target(Math.max(1, Math.round(s.width * k)), Math.max(1, Math.round(s.height * k)), gl.R8), p = this.use('refine', REFINE);
+        p.bind(0, 'uImage', s.texture); p.bind(1, 'uDepth', rough); p.set({ uAspect: s.width / s.height }); p.draw(to); gl.deleteFramebuffer(to.frame);
+        this.shapes.set(id, { texture: to.texture, version: bitmap.version }); return to.texture;
+    }
+
     private develop(recipe: Recipe, bitmaps: Bitmaps, overlay: string | null) {
         const gl = this.gl, s = this.source!;
         const masks = Object.values(recipe.masks).filter((m) => m.visible || m.id === overlay).sort((a, b) => a.order - b.order).slice(0, MAX_MASKS);
@@ -278,6 +287,7 @@ export class Renderer {
         const gl = this.gl, base = this.developed!, v = (key: string) => (get(recipe, 'fx.' + key) as number) / 100, all = v('amount'), s = this.source!, aspect = s.width / s.height;
         const version = get(recipe, 'fx.depth') as string, found = version ? bitmaps({ id: DEPTH_MAP, kind: 'subject', mode: 'add', shape: {}, computedFor: version }) : null, depth = found?.version === version ? found : null;
         const lights = lamps(recipe).filter((l) => !l.off).slice(0, MAX_LAMPS), scene = lights.filter((l) => l.scene > 0), shining = lights.filter((l) => l.glow > 0 || l.rays > 0);
+        const place = (l: Lamp) => (depth && l.deep !== undefined ? l.deep / 100 : -1);
         const near = !!depth && (v('focusBlur') > 0 || v('mist') > 0 || scene.length > 0), glow = shining.length > 0 || ['bloom', 'halation', 'stars', 'dream'].some((k) => v(k) > 0);
         if (all <= 0 || (!near && !glow)) { this.free(this.made); this.made = undefined; this.madeKey = ''; return base; }
         // Half the size is four times as fast, and looks the same when no more than that is shown.
@@ -285,13 +295,13 @@ export class Renderer {
         const key = JSON.stringify([size, this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth]);
         if (key === this.madeKey && this.made) return this.made;
         this.free(this.made); this.made = undefined;
-        const map = depth ? this.shape(DEPTH_MAP, depth) : s.texture; let from = base;
+        const map = depth ? this.depthOf(depth) : s.texture; let from = base;
         const next = (draw: (to: Target) => void) => { const to = this.target(width, height, gl.RGB10_A2); draw(to); if (from !== base) this.free(from); from = to; };
         if (near) next((to) => {
             const small = this.smaller(from), p = this.use('depth', DEPTH), focus = get(recipe, 'fx.focus') as number;
             p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map);
             p.set({ uBlur: [v('focusBlur') * all, focus < 0 ? autoFocus(depth!) : focus / 100, v('focusRange')], uMist: [v('mist') * all, v('mistFrom'), v('mistWarm')], uAspect: aspect, uTall: small.height });
-            p.int('uLamps', scene.length); p.list('uLamp', 3, scene.flatMap((l) => [l.x, l.y, strength(l.scene) * all])); p.list('uTone', 3, scene.flatMap(tone));
+            p.int('uLamps', scene.length); p.list('uLamp', 3, scene.flatMap((l) => [l.x, l.y, strength(l.scene) * all])); p.list('uTone', 3, scene.flatMap(tone)); p.list('uAt', 1, scene.map(place));
             p.draw(to); this.free(small);
         });
         if (glow) next((to) => {
@@ -300,7 +310,7 @@ export class Renderer {
             const p = this.use('glow', GLOW); p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uBright', bright.texture); p.bind(3, 'uDepth', map);
             p.set({ uBloom: [v('bloom') * all, v('bloomSize'), v('bloomWarm')], uDream: [v('dream') * all, v('dreamSize')], uHalo: v('halation') * all, uStars: [v('stars') * all, v('starsLength'), get(recipe, 'fx.starsPoints') as number, v('starsAngle') * 100 * Math.PI / 180],
                 uAspect: aspect, uTall: small.height, uDeep: !!depth });
-            p.int('uLamps', shining.length); p.list('uLamp', 4, shining.flatMap((l) => [l.x, l.y, strength(l.glow) * all, lampSize(l.size)])); p.list('uTone', 3, shining.flatMap(tone)); p.list('uRays', 2, shining.flatMap((l) => [strength(l.rays) * all, l.length / 100]));
+            p.int('uLamps', shining.length); p.list('uLamp', 4, shining.flatMap((l) => [l.x, l.y, strength(l.glow) * all, lampSize(l.size)])); p.list('uTone', 3, shining.flatMap(tone)); p.list('uAt', 1, shining.map(place)); p.list('uRays', 2, shining.flatMap((l) => [strength(l.rays) * all, l.length / 100]));
             p.draw(to); this.free(small); this.free(bright);
         });
         this.made = from; this.madeKey = key; return from;
