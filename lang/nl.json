@@ -329,7 +329,6 @@
  "Light set automatically.": "Licht automatisch ingesteld.",
  "Light set in {n} photos.": "Licht ingesteld in {n} foto's.",
  "Measuring the depth": "Diepte wordt gemeten",
- "Mist": "Mist",
  "Morning mist": "Ochtendmist",
  "Motion": "Beweging",
  "Old film": "Oude film",
@@ -674,5 +673,17 @@
  "Beam width": "Breedte van de bundel",
  "Drag to turn the light": "Sleep om het licht te richten",
  "Depth in colors": "Diepte in kleuren",
- "Measure the depth again": "Diepte opnieuw meten"
+ "Measure the depth again": "Diepte opnieuw meten",
+ "Clouds": "Wolken",
+ "Cloud {n}": "Wolk {n}",
+ "Add a cloud": "Wolk toevoegen",
+ "Drag the cloud": "Sleep de wolk",
+ "Show cloud": "Wolk tonen",
+ "Duplicate cloud": "Wolk dupliceren",
+ "Delete cloud": "Wolk verwijderen",
+ "Another shape": "Andere vorm",
+ "Along the ground": "Langs de grond",
+ "Density": "Dichtheid",
+ "A photo can have up to {n} clouds.": "Een foto kan tot {n} wolken hebben.",
+ "Click where the cloud should be.": "Klik waar de wolk moet komen."
 }

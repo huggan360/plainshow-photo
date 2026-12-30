@@ -329,7 +329,6 @@
  "Light set automatically.": "Ljuset ställdes in automatiskt.",
  "Light set in {n} photos.": "Ljuset ställdes in i {n} bilder.",
  "Measuring the depth": "Mäter djupet",
- "Mist": "Dimma",
  "Morning mist": "Morgondimma",
  "Motion": "Rörelse",
  "Old film": "Gammal film",
@@ -674,5 +673,17 @@
  "Beam width": "Ljuskäglans bredd",
  "Drag to turn the light": "Dra för att rikta ljuset",
  "Depth in colors": "Djup i färger",
- "Measure the depth again": "Mät djupet igen"
+ "Measure the depth again": "Mät djupet igen",
+ "Clouds": "Moln",
+ "Cloud {n}": "Moln {n}",
+ "Add a cloud": "Lägg till ett moln",
+ "Drag the cloud": "Dra molnet",
+ "Show cloud": "Visa molnet",
+ "Duplicate cloud": "Kopiera molnet",
+ "Delete cloud": "Ta bort molnet",
+ "Another shape": "En annan form",
+ "Along the ground": "Längs marken",
+ "Density": "Täthet",
+ "A photo can have up to {n} clouds.": "En bild kan ha upp till {n} moln.",
+ "Click where the cloud should be.": "Klicka där molnet ska vara."
 }

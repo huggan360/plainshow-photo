@@ -42,7 +42,7 @@ export const DEFAULTS: Readonly<Settings> = Object.freeze({
     'fx.stars': 0, 'fx.starsLength': 40, 'fx.starsPoints': 2, 'fx.starsAngle': 0,
     'fx.dream': 0, 'fx.dreamSize': 40, 'fx.leak': 0, 'fx.leakAngle': 0, 'fx.leakHue': 20,
     // A focus of -1 follows the nearest thing by the middle.
-    'fx.focusBlur': 0, 'fx.focus': -1, 'fx.focusRange': 25, 'fx.mist': 0, 'fx.mistFrom': 30, 'fx.mistWarm': 0,
+    'fx.focusBlur': 0, 'fx.focus': -1, 'fx.focusRange': 25, 'fx.mist': 0, 'fx.mistLow': 35, 'fx.clouds': [], 'fx.mistFrom': 30, 'fx.mistWarm': 0,
     'retro.frame': 'none', 'frame.size': 100, 'frame.color': '', 'retro.dust': 0, 'retro.shift': 0, 'retro.lines': 0,
     'geometry.crop': [0, 0, 1, 1], 'geometry.angle': 0, 'geometry.turns': 0, 'geometry.flipX': false, 'geometry.flipY': false,
     'geometry.vertical': 0, 'geometry.horizontal': 0,
@@ -165,6 +165,7 @@ export function blend(from: Recipe, to: Recipe, k: number): Recipe {
         if (HOW.test(key) || same(a, b)) settings[key] = b;
         else if (typeof a === 'number' && typeof b === 'number') { const most = key === 'light.exposure' ? 5 : 100, v = Math.min(most, Math.max(a >= 0 && b >= 0 ? 0 : -most, a + (b - a) * k)); settings[key] = Math.round(v * (most === 5 ? 100 : 1)) / (most === 5 ? 100 : 1); }
         else if (key.startsWith('curve.')) settings[key] = (b as number[][]).map(([x, y]) => { const was = line(a as number[][], x); return [x, Math.min(1, Math.max(0, was + (y - was) * k))]; });
+        else if (key === 'fx.clouds') settings[key] = (b as unknown as Cloud[]).map((c) => ({ ...c, amount: Math.min(100, c.amount * k) })) as unknown as Json;
         else if (key === 'fx.lights') settings[key] = (b as unknown as Lamp[]).map((l) => ({ ...l, glow: Math.min(100, l.glow * k), rays: Math.min(100, l.rays * k), scene: Math.min(100, l.scene * k), ...(l.reflect ? { reflect: Math.min(100, l.reflect * k) } : {}) })) as unknown as Json;
         else settings[key] = b;
     }
@@ -182,6 +183,10 @@ export const lampSize = (v: number) => .006 + .394 * (v / 100) ** 2;
 /** Half the angle a beam opens to, in radians. */
 export const opens = (l: Lamp) => .05 + 1.2 * ((l.beam ?? 35) / 100) ** 1.3;
 /** The lights of an edit. One made before there could be several looks as it did. */
+/** A cloud in the scene: its middle, how close it is (0 to 100), how large on the photo, how dense, how wide, and which shape it has. */
+export type Cloud = { x: number; y: number; deep: number; size: number; amount: number; wide: number; seed: number; off?: boolean };
+export const MAX_CLOUDS = 6;
+export const clouds = (recipe: Recipe) => get(recipe, 'fx.clouds') as unknown as Cloud[];
 export function lamps(recipe: Recipe): Lamp[] {
     const all = recipe.settings['fx.lights'], n = (key: string) => get(recipe, 'fx.' + key) as number; if (Array.isArray(all) && all.length) return all as unknown as Lamp[];
     if (!(n('sun') > 0 || n('rays') > 0 || n('relight') > 0)) return []; const [x, y] = get(recipe, 'fx.sunPoint') as number[], warm = n('sunWarm') / 100;
@@ -191,7 +196,7 @@ export function lamps(recipe: Recipe): Lamp[] {
 export const withLamps = (all: Lamp[]): Settings => ({ 'fx.lights': all as unknown as Json, ...Object.fromEntries(['sun', 'sunSize', 'sunWarm', 'sunPoint', 'rays', 'raysLength', 'relight'].map((k) => ['fx.' + k, DEFAULTS['fx.' + k]])) });
 
 /** Effects that look at how far away things are. Without a depth map they show nothing. */
-export const usesDepth = (recipe: Recipe) => ['fx.focusBlur', 'fx.mist'].some((key) => (get(recipe, key) as number) > 0) || lamps(recipe).some((l) => !l.off && (l.scene > 0 || (l.reflect ?? 0) > 0 || ((covered(l) || l.aim) && (l.glow > 0 || l.rays > 0))));
+export const usesDepth = (recipe: Recipe) => ['fx.focusBlur', 'fx.mist'].some((key) => (get(recipe, key) as number) > 0) || clouds(recipe).some((c) => !c.off && c.amount > 0) || lamps(recipe).some((l) => !l.off && (l.scene > 0 || (l.reflect ?? 0) > 0 || ((covered(l) || l.aim) && (l.glow > 0 || l.rays > 0))));
 /** The depth map is kept beside the masks under this name. */
 export const DEPTH_MAP = 'depth';
 /** The photo without its noise, as the denoising model made it. Kept there too. */

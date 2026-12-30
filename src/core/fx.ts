@@ -80,12 +80,15 @@ const THICK = `uniform vec3 uMist; float thick(float d){ return pow(max(0.,(1.-d
  * in alpha how thick it is compared to THICK. Neighbours take their steps in different places, and HAZE joins them.
  * uLamp: place, depth, size. uHow: how strong, whether it is the sky, whether its color is the photo's own.
  */
-export const FOG = HEAD + THICK + AIMED(10) + `uniform sampler2D uMip,uDepth; uniform vec4 uLamp[10]; uniform vec3 uTone[10]; uniform vec3 uHow[10]; uniform int uLamps,uSteps,uShadow; uniform float uAspect,uTall;
-const float B=.04; float hash(vec3 p){ p=fract(p*.1031); p+=dot(p,p.zyx+31.32); return fract((p.x+p.y)*p.z); }
-float noise(vec3 p){ vec3 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); vec2 e=vec2(0,1);
- return mix(mix(mix(hash(i),hash(i+e.yxx),f.x),mix(hash(i+e.xyx),hash(i+e.yyx),f.x),f.y),mix(mix(hash(i+e.xxy),hash(i+e.yxy),f.x),mix(hash(i+e.xyy),hash(i+1.),f.x),f.y),f.z); }
-/** Banks and wisps, thicker along the ground. One on the whole. */
-float drift(vec2 X,float d){ float z=-log(d+B); vec3 q=vec3(X*vec2(2.2,5.5)*(1.+.3*z),z*2.6)+7.; q.x+=noise(q*.7+20.)*1.4; float n=noise(q)*.55+noise(q*2.3+5.)*.3+noise(q*5.1+9.)*.15; return max(.12,1.+(n-.5)*2.1)*mix(.8,1.25,smoothstep(-.35,.45,X.y)); }
+const VAPOUR = `const float B=.04; uniform highp sampler3D uNoise; float hash(vec3 p){ p=fract(p*.1031); p+=dot(p,p.zyx+31.32); return fract((p.x+p.y)*p.z); }
+/** More light comes on towards the eye than is thrown back. */
+float forward(float c){ return mix(1.,.75/pow(1.25-c,1.5),.45); }
+`;
+export const FOG = HEAD + THICK + AIMED(10) + VAPOUR + `uniform sampler2D uMip,uDepth; uniform vec4 uLamp[10]; uniform vec3 uTone[10],uHow[10],uGround; uniform int uLamps,uSteps,uShadow; uniform float uAspect,uTall,uLow;
+/** Banks and wisps in the world, as large up close as far away, and thicker low above the ground. One on the whole. */
+float drift(vec2 X,float d){ float z=1./(d+B); vec3 W=vec3(X,1)*z; float l=log2(z)*.8,k=floor(l),s=.34*exp2(-k); vec3 q=W*vec3(1,2.1,1);
+ q+=(textureLod(uNoise,q*s*.45+.37,0.).r-.5)*.7/s*.4; float n=mix(textureLod(uNoise,q*s,0.).r,textureLod(uNoise,q*s*.5,0.).r,l-k),e=mix(textureLod(uNoise,q*s*3.1,0.).g,textureLod(uNoise,q*s*1.55,0.).g,l-k);
+ float above=max(0.,1.-dot(uGround,W)); return max(.05,1.+(n-.5)*4.6+(e-.5)*1.3)*mix(1.,2.8*exp(-above*2.1)+.08,uLow); }
 void main(){ float d=texture(uDepth,uv).r,most=1.-uMist.y; vec2 one=vec2(uAspect,1),X=(uv-.5)*one; ivec2 cell=ivec2(gl_FragCoord.xy)&3; float turn=(float((cell.x*5+cell.y*7+cell.x*cell.y*3)&15)+.5)/16.;
  if(d>=most){ o=vec4(0,0,0,1); return; }
  vec3 own[10]; for(int i=0;i<uLamps;i++) { own[i]=uTone[i]; if(uHow[i].z>.5){ // a lamp is burnt out to white in most photos, and shows its color around it
@@ -95,7 +98,7 @@ void main(){ float d=texture(uDepth,uv).r,most=1.-uMist.y; vec2 one=vec2(uAspect
   float left=through*exp(-part),w=through-left; through=left; if(w<.0015) continue; vec3 lit=vec3(0);
   for(int i=0;i<uLamps;i++){ vec4 lamp=uLamp[i]; float sky=uHow[i].y,at=lamp.z+B; vec2 gap=(lamp.xy-uv)*one; float across=length(gap),fall;
    if(sky>.5) fall=.75*exp(-across*3.4)+.3*exp(-across*1.1);
-   else { vec3 way=vec3((lamp.xy-.5)*one,1)/at-vec3(X,1)/(here+B); float x=max(0.,length(way)*at-lamp.w*.5); fall=exp(-x*uMist.x*1.2)*(1.1/(1.+150.*x*x)+.11/(1.+10.*x*x))*beam(uAim[i],normalize(-way)); }
+   else { vec3 way=vec3((lamp.xy-.5)*one,1)/at-vec3(X,1)/(here+B); float x=max(0.,length(way)*at-lamp.w*.5); vec3 to=normalize(way); fall=exp(-x*uMist.x*1.2)*(1.1/(1.+150.*x*x)+.11/(1.+10.*x*x))*beam(uAim[i],-to)*forward(dot(normalize(vec3(X,1)),to)); }
    fall*=uHow[i].x; if(fall<.004) continue;
    // One over the distance is linear across the picture, so the way to the light is a straight line in the depth map too.
    float free=1.,wide=.012+lamp.w*.05; for(int k=0;k<uShadow;k++){ float r=(float(k)+fract(turn*7.+float(s)*.618))/float(uShadow); r*=mix(1.,r,.35); vec2 p=mix(uv,lamp.xy,r); float over=textureLod(uDepth,p,0.).r-mix(here,lamp.z,r);
@@ -115,6 +118,36 @@ void main(){ vec3 c=dec(texture(uImage,uv).rgb); float d=texture(uDepth,uv).r,al
   c=1.-(1.-min(c,1.))*exp(-f.rgb*tint*(1.-left)); }
  // Slow slopes would show steps without a little noise.
  o=vec4(enc(c)+(hash(gl_FragCoord.xy)-.5)/900.,1); }`;
+
+/**
+ * Clouds that hang in the scene. Each is a billowing body in the world, with what stands in front of it cut out by
+ * depth. At every step the light is followed out through the cloud itself, so it has a bright and a dark side.
+ * uCloud: place, depth, size. uPuff: how dense, how wide, which shape. Gives the light in it and how much it covers.
+ */
+export const CLOUD = HEAD + THICK + AIMED(10) + VAPOUR + `uniform sampler2D uMip,uDepth; uniform vec4 uCloud[6],uPuff[6],uLamp[10]; uniform vec3 uTone[10],uHow[10]; uniform int uClouds,uLamps,uSteps; uniform float uAspect,uTall;
+float puff(vec3 p,vec4 how,bool fine){ vec3 q=p/vec3(how.y,.62,1); if(q.y>0.) q.y*=1.6; float r=dot(q,q); if(r>=1.) return 0.; vec3 s=p*.4+how.z*vec3(.37,.61,.83); float n=textureLod(uNoise,s,0.).r*.68+textureLod(uNoise,s*2.7,0.).r*.32; if(fine) n-=(.55-textureLod(uNoise,s*5.3,0.).g)*.5+(.5-textureLod(uNoise,s*11.,0.).g)*.18; return smoothstep(0.,.26,(1.-r)*1.2+n*1.25-1.2); }
+void main(){ vec2 one=vec2(uAspect,1),X=(uv-.5)*one; float end=1./(texture(uDepth,uv).r+B),turn=hash(vec3(gl_FragCoord.xy,3)); vec3 V=vec3(X,1);
+ vec3 air=dec(textureLod(uMip,uv,20.).rgb),sky=dec(textureLod(uMip,vec2(.5,.1),max(0.,log2(uTall*.3))).rgb),amb=mix(air,sky,.6); amb=mix(amb,vec3(dot(amb,L)),.45)*1.25+.004;
+ vec3 own[10]; for(int i=0;i<uLamps;i++){ own[i]=uTone[i]; if(uHow[i].z>.5){ float l=log2(max(1.,uLamp[i].w*uTall*.5)); own[i]=dec(min(textureLod(uMip,uLamp[i].xy,l+1.).rgb,1.))+.02; } }
+ vec3 sum=vec3(0); float left=1.;
+ for(int c=0;c<uClouds;c++){ // the closest one comes first
+  vec4 cloud=uCloud[c],how=uPuff[c]; float at=cloud.z+B,R=cloud.w/at; vec3 C=vec3((cloud.xy-.5)*one,1)/at,E=vec3(how.y,.62,1)*R,v=V/E,o0=-C/E; float a=dot(v,v),b=dot(v,o0),h=b*b-a*(dot(o0,o0)-1.); if(h<=0.) continue; h=sqrt(h);
+  float from=max((-b-h)/a,.9),to=min((-b+h)/a,end); if(to<=from) continue; float part=(to-from)/float(uSteps),thin=how.x*11./R*length(V)*part,through=1.; vec3 lit=vec3(0);
+  float haze=1.-exp(-thick(cloud.z));
+  for(int s=0;s<uSteps;s++){ vec3 P=V*(from+(float(s)+turn)*part),p=(P-C)/R; float d=puff(p,how,true); if(d<.004) continue; float w=through*(1.-exp(-d*thin)); through*=exp(-d*thin);
+   float up=clamp(.55-p.y*.75,0.,1.); vec3 got=amb*mix(.2,.62,up); bool sun=false;
+   for(int i=-1;i<uLamps;i++){ vec3 T; float power; vec3 color; // the daylight comes last to what has no sun of its own
+    if(i<0){ T=normalize(vec3(-.45,-.8,-.35)); power=2.5; color=amb; }
+    else { bool far=uHow[i].y>.5; vec3 S=vec3((uLamp[i].xy-.5)*one,1)/(far?.004:uLamp[i].z+B),way=S-P; T=normalize(way); color=own[i]; if(far) power=uHow[i].x*.4; else { float x=max(0.,length(way)*(uLamp[i].z+B)-uLamp[i].w*.5); power=uHow[i].x*(1.1/(1.+60.*x*x)+.16/(1.+7.*x*x))*beam(uAim[i],-T); } }
+    if(power<.004) continue; float deep=0.; for(int k=1;k<=5;k++){ float r=.055*float(k*k)*.45+.03; deep+=puff(p+T*r,how,false)*(.05+.045*float(k)); } deep*=how.x*11.;
+    got+=color*power*(exp(-deep*1.25)*.85*forward(dot(normalize(V),T))+.22*exp(-deep*.25)); }
+   lit+=got*w; if(through<.01) break; }
+  float cover=1.-through; lit=mix(lit,amb*.8*cover,haze); sum+=lit*left; left*=through; if(left<.01) break; }
+ o=vec4(min(sum,12.),1.-left); }`;
+/** The clouds over the photo. */
+export const OVERCAST = HEAD + `uniform sampler2D uImage,uDepth,uSky; void main(){ vec3 c=dec(texture(uImage,uv).rgb); float d=texture(uDepth,uv).r,n=0.; vec2 px=1./vec2(textureSize(uSky,0)); vec4 f=vec4(0);
+ for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){ vec2 p=uv+vec2(x,y)*px; float w=exp(-float(x*x+y*y)*.35)*(exp(-abs(textureLod(uDepth,p,0.).r-d)*45.)+.002); f+=textureLod(uSky,p,0.)*w; n+=w; } f/=n;
+ vec3 l=f.rgb/max(f.a,1e-3); l=mix(l,.55+.43*(1.-exp((.55-l)/.43)),step(.55,l)); o=vec4(enc(mix(c,min(l,1.),min(f.a,1.))),1); }`;
 
 /**
  * The slopes of things, and in blue how sure they are. Close to an outline the depth is a ramp between two things,

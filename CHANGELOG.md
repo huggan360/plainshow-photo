@@ -2,6 +2,9 @@
 
 ## v0.9.0
 
+- **3D** is a tab of its own (D), with light sources, fog and clouds.
+- **Fog** is a real volume in the scene instead of the old mist. It has banks and wisps that are as large up close as far away, lies along the ground as low as you want, and glows around lamps and against the light. Photos with mist keep their settings, but look a little different.
+- **Clouds** can be placed in the scene, up to six. Each is a billowing body with a bright and a dark side, lit by the photo's light and your light sources, and stands behind or in front of things by depth. Drag it on the photo or in 3D, and roll the dice for another shape.
 - **Light sources** are lit anew. Their light fills the air around them, passes in front of and behind things by depth, falls off with distance and lands on what is near, so it no longer stops at whatever stands closest to you.
 - **One way**: a light can shine in one direction. Drag the end of its line on the photo or in 3D to turn it, and set how wide the beam is.
 - **A much better depth model** for lights, mist, depth blur and the 3D view: hair, faces, branches and skies keep their shape. It downloads once (670 MB) and needs 5 GB of free memory; with less, the small one is used as before. A photo that already has a depth map keeps it until you press **Measure the depth again** in the 3D view.

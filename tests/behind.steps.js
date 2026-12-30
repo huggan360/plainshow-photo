@@ -6,7 +6,7 @@ window.click = async (x, y) => { const p = q('.pe-picture'), c = q('.pe-picture 
 window.depth = () => qa('.pe-panel input[type=range]').find((e) => e.getAttribute('aria-label') === 'Depth')?.value;
 window.red = () => Number(q('.pe-picture').dataset.marked ?? 0);
 window.over = async (x, y) => { const c = q('.pe-picture canvas'), r = c.getBoundingClientRect(); c.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientX: r.left + r.width * x, clientY: r.top + r.height * y })); };
-window.light = async (x, y) => { key('g'); await wait(120); text('.ps-btn', 'Add a light').click(); await wait(120); text('.ps-btn', 'Place').click(); await wait(60); if (!q('.pe-picture').style.cursor.includes('svg')) throw Error('no cursor'); await click(x, y); const t = performance.now(); await until('the depth', depth, 50000); await wait(200); return depth() + ', ' + Math.round(performance.now() - t) + ' ms'; };
+window.light = async (x, y) => { key('d'); await wait(120); text('.ps-btn', 'Add a light').click(); await wait(120); text('.ps-btn', 'Place').click(); await wait(60); if (!q('.pe-picture').style.cursor.includes('svg')) throw Error('no cursor'); await click(x, y); const t = performance.now(); await until('the depth', depth, 50000); await wait(200); return depth() + ', ' + Math.round(performance.now() - t) + ' ms'; };
 await go('p177'); const r = await light(.51, .6); await slide('Glow', 85); await slide('Size', 45); await slide('Light rays', 75); await wait(400); return 'behind by itself at ' + r;
 ----
 await slide('Depth', 100); await wait(400); if (depth() !== '100') throw Error('not in front'); return 'in front';
