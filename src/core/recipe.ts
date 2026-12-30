@@ -172,13 +172,15 @@ export function blend(from: Recipe, to: Recipe, k: number): Recipe {
 }
 
 /** A light source in the picture. Strengths and size go from 0 to 100, hue is in degrees, and `sat` is how colored it is. */
-export type Lamp = { x: number; y: number; glow: number; size: number; hue: number; sat: number; rays: number; length: number; /** Light it throws on the scene; needs the depth. */ scene: number; /** How close it is, 0 (far away) to 100 (in front): what is closer covers it. AUTO finds its place in the depth map; without this it is in front of everything, as before lights had a depth. */ deep?: number; /** How much of it the surfaces throw back, and how wet the ground is: 50 is as the photo shows it. */ reflect?: number; wet?: number; off?: boolean };
+export type Lamp = { x: number; y: number; glow: number; size: number; hue: number; sat: number; rays: number; length: number; /** Light it throws on the scene; needs the depth. */ scene: number; /** How close it is, 0 (far away) to 100 (in front): what is closer covers it. AUTO finds its place in the depth map; without this it is in front of everything, as before lights had a depth. */ deep?: number; /** How much of it the surfaces throw back, and how wet the ground is: 50 is as the photo shows it. */ reflect?: number; wet?: number; /** What it points at, as x, y and how close, when it shines one way only, and how wide it opens. */ aim?: [number, number, number]; beam?: number; off?: boolean };
 export const MAX_LAMPS = 6, AUTO = -1;
 /** Whether something in the photo can cover the light. */
 export const covered = (l: Lamp) => l.deep !== undefined && l.deep < 100;
 /** Strength as it is drawn: a slider's first steps are barely visible, also at night. `finer` is the way back. */
 export const strength = (v: number) => (v / 100) ** 2.2, finer = (v: number) => Math.round(Math.max(0, v) ** (1 / 2.2) * 100);
 export const lampSize = (v: number) => .006 + .394 * (v / 100) ** 2;
+/** Half the angle a beam opens to, in radians. */
+export const opens = (l: Lamp) => .05 + 1.2 * ((l.beam ?? 35) / 100) ** 1.3;
 /** The lights of an edit. One made before there could be several looks as it did. */
 export function lamps(recipe: Recipe): Lamp[] {
     const all = recipe.settings['fx.lights'], n = (key: string) => get(recipe, 'fx.' + key) as number; if (Array.isArray(all) && all.length) return all as unknown as Lamp[];
@@ -189,7 +191,7 @@ export function lamps(recipe: Recipe): Lamp[] {
 export const withLamps = (all: Lamp[]): Settings => ({ 'fx.lights': all as unknown as Json, ...Object.fromEntries(['sun', 'sunSize', 'sunWarm', 'sunPoint', 'rays', 'raysLength', 'relight'].map((k) => ['fx.' + k, DEFAULTS['fx.' + k]])) });
 
 /** Effects that look at how far away things are. Without a depth map they show nothing. */
-export const usesDepth = (recipe: Recipe) => ['fx.focusBlur', 'fx.mist'].some((key) => (get(recipe, key) as number) > 0) || lamps(recipe).some((l) => !l.off && (l.scene > 0 || (l.reflect ?? 0) > 0 || (covered(l) && (l.glow > 0 || l.rays > 0))));
+export const usesDepth = (recipe: Recipe) => ['fx.focusBlur', 'fx.mist'].some((key) => (get(recipe, key) as number) > 0) || lamps(recipe).some((l) => !l.off && (l.scene > 0 || (l.reflect ?? 0) > 0 || ((covered(l) || l.aim) && (l.glow > 0 || l.rays > 0))));
 /** The depth map is kept beside the masks under this name. */
 export const DEPTH_MAP = 'depth';
 /** The photo without its noise, as the denoising model made it. Kept there too. */

@@ -8,7 +8,7 @@ test -x bin/plainshow-photo && test -f bin/libonnxruntime.so.1
 mkdir -p "$dest" "$HOME/.local/bin" "$share/applications"
 install -m755 bin/plainshow-photo "$dest/plainshow-photo.new"
 mv -f "$dest/plainshow-photo.new" "$dest/plainshow-photo"
-install -m644 bin/libonnxruntime.so.1 share/licenses/plainshow-photo/* "$dest/"
+install -m644 bin/libonnxruntime.so.1 bin/libonnxruntime_providers_webgpu.so share/licenses/plainshow-photo/* "$dest/"
 for icon in share/icons/hicolor/*/apps/plainshow-photo.png; do
   mkdir -p "$share/$(dirname "${icon#share/}")"
   install -m644 "$icon" "$share/${icon#share/}"

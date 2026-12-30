@@ -6,6 +6,9 @@
 #include <map>
 #include <numeric>
 #include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <onnxruntime_cxx_api.h>
 #include <vector>
 #ifdef Q_OS_WIN
@@ -26,6 +29,8 @@ constexpr File ENCODER{"sam2.1_hiera_tiny_encoder.onnx", "667384d1e686de6828b841
 constexpr File DECODER{"sam2.1_hiera_tiny_decoder.onnx", "c40f5aa7d37b681cd500481a85d44839fd81c93dce1e86271a2c866470d22105", 16519561};
 // How far away everything is: Depth Anything V2 Small, Apache-2.0.
 constexpr File DEPTH{"depth_anything_v2_small_fp16.onnx", "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04", 49642442, "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_fp16.onnx"};
+// The same, with single hairs and leaves: Depth Anything 3, the large one for single photos. Apache-2.0, by ByteDance; written by ops/depth.py.
+constexpr File DEPTH_LARGE{"da3mono_large_fp16.onnx", "164c6a5587273bc4cd658a29fcfccaae88372ea2952285fbac5e9424ed088fb2", 668575883, "https://github.com/huggan360/plainshow-photo/releases/download/models-1/da3mono_large_fp16.onnx"};
 // Recognises what a photo is of: the picture half of CLIP ViT-B/32, MIT, by OpenAI.
 constexpr File SCENE{"clip_vit_b32_vision_quantized.onnx", "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299", 89117001, "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/6b7c523703ae26e39be4b03774966f8571c7f523/onnx/vision_model_quantized.onnx"};
 // What each surface is: PP-MobileSeg base, trained on ADE20K. Apache-2.0, by PaddlePaddle.
@@ -113,7 +118,10 @@ void follow(Plane &mask, const QByteArray &rgba, int r, bool firm = true) {
 struct Segmenter::Models {
   QString folder;
   Ort::Env env{ORT_LOGGING_LEVEL_ERROR, "plainshow-photo"};
-  std::map<QString, std::unique_ptr<Ort::Session>> open;
+  struct Opened { std::unique_ptr<Ort::Session> session; bool card = false; };
+  std::map<QString, Opened> open;
+  std::vector<Ort::ConstEpDevice> card; // the graphics card, when it is one to use
+  bool looked = false;
   QByteArray seen; // the picture the features below belong to
   std::vector<std::string> names;
   std::vector<Ort::Value> features;
@@ -152,23 +160,68 @@ struct Segmenter::Models {
     if (!written) throw Problem{"The model could not be saved. Check the disk space."};
     if (hash.result().toHex() != file.sha256 || !out.commit()) throw Problem{"The downloaded model was damaged. Try again."};
   }
-  Ort::Session &session(const File &file) {
+  // NVIDIA cards do the work many times faster, with nothing but their usual driver.
+  void findCard() {
+    if (std::exchange(looked, true)) return;
+    const auto wanted = qEnvironmentVariable("PLAINSHOW_GPU"); // off, or any for tests
+    if (wanted == "off") return;
+#ifdef Q_OS_WIN
+    const auto plugin = QCoreApplication::applicationDirPath() + "/onnxruntime_providers_webgpu.dll";
+    const auto path = plugin.toStdWString();
+#else
+    const auto plugin = QCoreApplication::applicationDirPath() + "/libonnxruntime_providers_webgpu.so";
+    const auto path = QFile::encodeName(plugin).toStdString();
+#endif
+    if (!QFileInfo::exists(plugin)) return;
+    try {
+      env.RegisterExecutionProviderLibrary("webgpu", path);
+      for (const auto &device : env.GetEpDevices())
+        if (QByteArray(device.EpName()).startsWith("WebGpu") && (device.Device().VendorId() == 0x10DE || wanted == "any")) { card = {device}; break; }
+    } catch (const std::exception &problem) { qWarning("Graphics card: %s", problem.what()); card.clear(); }
+    if (!card.empty()) qInfo("Models run on the graphics card");
+  }
+  Ort::Session &session(const File &file, bool fast = true) {
+    findCard();
     auto &slot = open[file.name];
-    if (!slot) {
+    if (!slot.session && fast && !card.empty()) {
+      try {
+        Ort::SessionOptions options;
+        options.AppendExecutionProvider_V2(env, card, std::unordered_map<std::string, std::string>{});
+        slot = {std::make_unique<Ort::Session>(env, where(file).c_str(), options), true};
+      } catch (const std::exception &problem) { qWarning("Graphics card: %s", problem.what()); }
+    }
+    if (!slot.session) {
       Ort::SessionOptions options;
       // Leave room for the interface to stay smooth.
       options.SetIntraOpNumThreads(std::clamp(QThread::idealThreadCount() - 2, 1, 8));
       // Memory goes back to the system after each run instead of being kept.
       options.DisableCpuMemArena();
       options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-#ifdef Q_OS_WIN
-      auto path = (folder + "/" + file.name).toStdWString();
-#else
-      auto path = QFile::encodeName(folder + "/" + file.name).toStdString();
-#endif
-      slot = std::make_unique<Ort::Session>(env, path.c_str(), options);
+      slot = {std::make_unique<Ort::Session>(env, where(file).c_str(), options), false};
     }
-    return *slot;
+    return *slot.session;
+  }
+#ifdef Q_OS_WIN
+  std::wstring where(const File &file) const { return (folder + "/" + file.name).toStdWString(); }
+#else
+  std::string where(const File &file) const { return QFile::encodeName(folder + "/" + file.name).toStdString(); }
+#endif
+  // All answers of a model. Ones from the graphics card that make no sense are worked out again without it.
+  std::vector<Ort::Value> ask(const File &file, Plane &data, int size, std::vector<std::string> *outputs = nullptr) {
+    session(file);
+    if (open[file.name].card) {
+      try {
+        auto out = infer(session(file), data, size, outputs);
+        if (std::all_of(out.begin(), out.end(), [](const Ort::Value &one) {
+              const auto numbers = floats(one);
+              return std::all_of(numbers.begin(), numbers.end(), [](float v) { return std::isfinite(v); });
+            })) return out;
+        qWarning("Graphics card: %s gave numbers that make no sense", file.name);
+      } catch (const std::exception &problem) { qWarning("Graphics card: %s", problem.what()); }
+      open.erase(file.name);
+      session(file, false); // stays without the card from here on
+    }
+    return infer(session(file), data, size, outputs);
   }
   static std::vector<Ort::Value> infer(Ort::Session &session, Plane &data, int size, std::vector<std::string> *outputs = nullptr) {
     Ort::AllocatorWithDefaultOptions allocator;
@@ -213,10 +266,10 @@ struct Segmenter::Models {
     auto key = QCryptographicHash::hash(job.picture, QCryptographicHash::Sha256);
     if (key != seen) {
       job.progress(.55, "Reading the photo");
-      auto &encoder = session(ENCODER);
+      session(ENCODER);
       check();
       auto data = input(job.picture, N);
-      features = infer(encoder, data, N, &names);
+      features = ask(ENCODER, data, N, &names);
       seen = key;
     }
     check();
@@ -249,7 +302,7 @@ struct Segmenter::Models {
     values.push_back(Ort::Value::CreateTensor<float>(memory, before.data(), before.size(), s4, 4));
     values.push_back(Ort::Value::CreateTensor<float>(memory, none, 1, s0, 1));
     const char *out[] = {"masks", "iou_predictions"};
-    auto result = session(DECODER).Run({}, in.data(), values.data(), values.size(), out, 2);
+    auto result = session(DECODER, false).Run({}, in.data(), values.data(), values.size(), out, 2);
     auto shape = result[0].GetTensorTypeAndShapeInfo().GetShape();
     auto score = result[1].GetTensorData<float>();
     const int side = int(shape.back()), count = int(shape[1]);
@@ -284,10 +337,11 @@ struct Segmenter::Models {
     const auto &file = light ? LIGHT : SUBJECT;
     fetch(file, job, 0, .4);
     job.progress(.45, "Finding the subject");
-    auto &model = session(file);
+    session(file);
     check();
     auto data = input(job.picture, N, light);
-    auto mask = floats(infer(model, data, N).at(light ? 0 : model.GetOutputCount() - 1));
+    auto all = ask(file, data, N);
+    auto mask = floats(light ? all.front() : all.back());
     check();
     if (mask.size() != size_t(N) * N) throw Problem{"The model gave an unexpected answer."};
     if (light) {
@@ -304,7 +358,6 @@ struct Segmenter::Models {
     const int w = job.size.width(), h = job.size.height();
     fetch(DENOISE, job, 0, .15);
     job.progress(.15, "Removing the noise");
-    auto &model = session(DENOISE);
     auto starts = [](int length) {
       std::vector<int> all{0};
       while (all.back() + T < length) all.push_back(std::min(all.back() + T - edge, length - T));
@@ -329,7 +382,7 @@ struct Segmenter::Models {
           const uchar *p = from + (size_t(mirror(top + y, h)) * w + mirror(left + x, w)) * 4;
           for (int c = 0; c < 3; ++c) data[(size_t(c) * T + y) * T + x] = p[c] / 255.f;
         }
-        const auto made = floats(infer(model, data, T)[0]);
+        const auto made = floats(ask(DENOISE, data, T)[0]);
         if (made.size() != data.size()) throw Problem{"The model gave an unexpected answer."};
         for (int y = 0; y < std::min(T, h); ++y) for (int x = 0; x < std::min(T, w); ++x) {
           const float a = float(std::min({x + 1, T - x, edge})) * float(std::min({y + 1, T - y, edge})) / (edge * edge);
@@ -362,25 +415,33 @@ struct Segmenter::Models {
     if (job.kind == "sky") {
       fetch(SKY, job, 0, .5);
       job.progress(.55, "Finding the sky");
-      auto &model = session(SKY);
+      session(SKY);
       check();
       auto data = input(job.picture, 320);
-      auto mask = enlarge(floats(infer(model, data, 320)[0]).data(), 320);
+      auto mask = enlarge(floats(ask(SKY, data, 320)[0]).data(), 320);
       check();
       job.progress(.9, "Following the edges");
       follow(mask, job.picture, 12);
       return job.way % 2 ? object(job, inside(mask), 0, .45, &mask) : mask;
     }
     if (job.kind == "depth") { // 1 is near, 0 far away
-      fetch(DEPTH, job, 0, .5);
+      // The exact model needs about 3.5 GB while it works.
+      const bool scarce = freeMemory() < qint64(5) << 30;
+      const auto &file = scarce ? DEPTH : DEPTH_LARGE;
+      fetch(file, job, 0, .5);
       job.progress(.55, "Measuring the depth");
-      auto &model = session(DEPTH);
       check();
-      constexpr int side = 518;
+      const int side = scarce ? 518 : 672;
       auto data = input(job.picture, side);
-      auto depths = floats(infer(model, data, side)[0]);
+      auto depths = floats(ask(file, data, side)[0]);
+      if (!scarce) open.erase(file.name); // too large to keep
       check();
       if (depths.size() != size_t(side) * side) throw Problem{"The model gave an unexpected answer."};
+      // Along its outer edge the model guesses; what is just inside goes on to there.
+      for (int y = 0; y < side; ++y) for (int x = 0; x < side; ++x) {
+        const int a = std::clamp(x, 5, side - 6), b = std::clamp(y, 5, side - 6);
+        if (a != x || b != y) depths[size_t(y) * side + x] = 2 * depths[size_t(b) * side + a] - depths[size_t(2 * b - y) * side + 2 * a - x];
+      }
       // A few odd points must not squeeze all the rest together.
       auto sorted = depths;
       std::sort(sorted.begin(), sorted.end());
@@ -394,11 +455,11 @@ struct Segmenter::Models {
     if (job.kind == "surface") { // 1 to 127 is how much it reflects, and 128 more for what lies flat; 0 is the sky
       fetch(SURFACE, job, 0, .6);
       job.progress(.65, "Feeling the surfaces");
-      auto &model = session(SURFACE);
+      session(SURFACE);
       check();
       constexpr int side = 512, kinds = 150;
       auto data = input(job.picture, side);
-      const auto score = floats(infer(model, data, side)[0]);
+      const auto score = floats(ask(SURFACE, data, side)[0]);
       check();
       if (score.size() != size_t(kinds) * side * side) throw Problem{"The model gave an unexpected answer."};
       Plane out(size_t(N) * N);
@@ -425,14 +486,14 @@ struct Segmenter::Models {
     if (job.kind == "scene") { // 512 numbers around the middle, which the page compares with its scenes
       fetch(SCENE, job, 0, .8);
       job.progress(.85, "Recognising the scene");
-      auto &model = session(SCENE);
+      session(SCENE);
       check();
       constexpr int side = 224;
       auto data = input(job.picture, side);
       // This model was trained with slightly different averages.
       const float mean[] = {.48145466f, .4578275f, .40821073f}, spread[] = {.26862954f, .26130258f, .27577711f}, m[] = {.485f, .456f, .406f}, s[] = {.229f, .224f, .225f};
       for (size_t i = 0; i < data.size(); ++i) { const size_t c = i / (side * side); data[i] = (data[i] * s[c] + m[c] - mean[c]) / spread[c]; }
-      auto seen = floats(infer(model, data, side)[0]);
+      auto seen = floats(ask(SCENE, data, side)[0]);
       check();
       if (seen.size() != 512) throw Problem{"The model gave an unexpected answer."};
       float most = 1e-6f;

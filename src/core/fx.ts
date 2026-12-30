@@ -34,8 +34,7 @@ void main(){ vec3 c=look(uv); float d=texture(uDepth,uv).r,m=uKnown?texture(uCut
  o=vec4(s/n,0,1); }`;
 
 /** What needs to know how far away things are: light on the scene and depth blur. uDepth is 1 up close, 0 far away. */
-export const DEPTH = HEAD + DISK + `uniform sampler2D uImage,uMip,uDepth; uniform vec3 uBlur; uniform vec3 uLamp[6]; uniform vec3 uTone[6]; uniform int uLamps; uniform float uAspect,uTall;
-uniform float uAt[6]; float depth(vec2 p){ return texture(uDepth,p).r; }
+export const DEPTH = HEAD + DISK + `uniform sampler2D uImage,uMip,uDepth; uniform vec3 uBlur; uniform float uAspect,uTall; float depth(vec2 p){ return texture(uDepth,p).r; }
 float coc(float d){ return clamp((abs(d-uBlur.y)-uBlur.z*.5)/.45,0.,1.)*uBlur.x; }
 void main(){ vec3 c=dec(texture(uImage,uv).rgb); float d=depth(uv);
  if(uBlur.x>0.){ float own=coc(d),wide=own; for(int i=0;i<8;i++){ float a=float(i)*.785; vec2 q=uv+vec2(cos(a)/uAspect,sin(a))*.012; float e=depth(q); if(e>d+.04) wide=max(wide,coc(e)*.7); }
@@ -44,14 +43,33 @@ void main(){ vec3 c=dec(texture(uImage,uv).rgb); float d=depth(uv);
     // Something sharp behind or beside never smears into what is blurred.
     float w=clamp((there-k*wide)/max(wide,.001)*3.+1.,e>d+.03?0.:.02,1.); w*=1.+6.*pow(clamp(dot(t,L),0.,1.),4.); s+=t*w; n+=w; }
    c=mix(c,s/n,smoothstep(.004,.09,wide)); } }
- if(uLamps>0){ // the shape of the scene, read from its depth, lit from the light's place
-  vec2 h=vec2(.006/uAspect,.006); vec2 g=vec2(0); for(int i=1;i<=3;i++){ float k=float(i); g+=vec2(depth(uv+vec2(h.x*k,0))-depth(uv-vec2(h.x*k,0)),depth(uv+vec2(0,h.y*k))-depth(uv-vec2(0,h.y*k)))/k; }
-  g*=1.-smoothstep(.06,.2,length(g)); // a jump in depth is an outline, not a surface
-  vec3 N=normalize(vec3(-g*2.2,.16)),sum=vec3(0); float dim=0.,near=9.; // what no light reaches gets darker, once
-  for(int i=0;i<uLamps;i++){ vec3 to=vec3((uLamp[i].xy-uv)*vec2(uAspect,1),uAt[i]<0.?.35:(uAt[i]-d)*1.3+.03); // from behind, it only reaches what is further away
-   float far=length(to.xy); sum+=uLamp[i].z*max(dot(N,normalize(to)),0.)/(1.+far*far*1.6)*2.4*uTone[i]; dim=max(dim,uLamp[i].z); near=min(near,far); }
-  c*=1.+sum-dim*.45*smoothstep(.1,1.1,near); }
  o=vec4(enc(c),1); }`;
+
+/** Where a light shines: the way it points in the world, and the cosine of half its angle. All around below -1. */
+const AIMED = (n: number) => `uniform vec4 uAim[${n}]; float beam(vec4 aim,vec3 way){ return aim.w<-1.?1.:smoothstep(aim.w-(1.-aim.w)*.35-.004,mix(aim.w,1.,.45),dot(way,aim.xyz)); }
+`;
+/**
+ * A light seen in the air. How much of it a point shows depends on how much air there is in front of that point close
+ * to the light, so it thins out softly over the ground instead of stopping, and what stands in the way throws shafts
+ * of shadow. The steps are taken where the light is strongest: evenly by the angle seen from it.
+ * uLamp: place, depth, size. uHow: glow, rays, length of the rays.
+ */
+export const AIR = HEAD + AIMED(6) + `uniform sampler2D uBright,uDepth; uniform vec4 uLamp[6]; uniform vec3 uTone[6]; uniform vec3 uHow[6]; uniform int uLamps,uSteps,uShadow; uniform float uAspect;
+const float B=.04; float near(vec2 p){ return textureLod(uDepth,p,0.).r; }
+void main(){ vec2 one=vec2(uAspect,1); ivec2 cell=ivec2(gl_FragCoord.xy)&3; float turn=(float((cell.x*5+cell.y*7+cell.x*cell.y*3)&15)+.5)/16.,d=near(uv),end=1./(d+B); vec3 V=vec3((uv-.5)*one,1),sum=vec3(0); float span=length(V);
+ for(int i=0;i<uLamps;i++){ vec4 lamp=uLamp[i]; float at=lamp.z+B,r=length((uv-lamp.xy)*one),size=lamp.w; vec3 S=vec3((lamp.xy-.5)*one,1)/at;
+  float mid=dot(V,S)/dot(V,V),gap=max(length(V*mid-S),(.004+size*.12)/at)/span,first=atan(-mid/gap),last=atan((end-mid)/gap),whole=1.5708-first,seen=0.,most=0.;
+  for(int k=0;k<uSteps;k++){ float z=mid+gap*tan(mix(first,last,(float(k)+turn)/float(uSteps))); vec3 P=V*z; float here=1./z-B,lit=beam(uAim[i],normalize(P-S)); if(lit<.003) continue;
+   // One over the distance is linear across the picture, so the way to the light is a straight line in the map too.
+   float free=1.; for(int j=0;j<uShadow;j++){ float t=(float(j)+fract(turn*7.+float(k)*.618))/float(uShadow); vec2 p=mix(uv,lamp.xy,t); if(p.x<0.||p.y<0.||p.x>1.||p.y>1.) break; float over=near(p)-mix(here,lamp.z,t); free*=1.-smoothstep(.012,.05,over)*(1.-smoothstep(.3,.5,over))*min(1.,9./float(uShadow)); if(free<.02) break; }
+   seen+=lit*free; most+=lit; }
+  seen=mix(most,seen,.68); // light is thrown about in the air, into the shadows too
+  seen*=(last-first)/whole/float(uSteps); if(uAim[i].w>=-1.) seen/=.12+.88*acos(clamp(uAim[i].w,-1.,1.))/1.5708;
+  float core=1.-smoothstep(lamp.z-.01-size*.06,lamp.z+.02+size*.12,d),face=uAim[i].w<-1.?1.:mix(.25,1.,smoothstep(-.4,.9,dot(normalize(-S),uAim[i].xyz)));
+  if(uHow[i].x>0.) sum+=(exp(-r*r/(size*size*.35))*1.5*core*face+(.55*exp(-r/(size*1.6))+.12*exp(-r/(size*5.)))*seen*1.15)*uHow[i].x*mix(vec3(1),uTone[i],.85);
+  if(uHow[i].y>0.){ float reach=mix(.35,1.,uHow[i].z),s=0.,m=0.; for(int k=0;k<40;k++){ float t=(float(k)+turn)/40.*reach,w=1.-.5*t/reach; vec2 p=mix(uv,lamp.xy,t); s+=max(textureLod(uBright,p,1.5).a,.5)*exp(-length((p-lamp.xy)*one)*3.2)*w; m+=w; }
+   sum+=pow(s/m,1.4)*uHow[i].y*2.6*exp(-r*mix(4.2,1.5,uHow[i].z))*seen*(uAim[i].w<-1.?seen:1.)*uTone[i]; } }
+ o=vec4(min(sum,24.),1); }`;
 
 /** How much mist there is on the way to a depth, before it drifts. uMist: how much, where it begins, how warm. */
 const THICK = `uniform vec3 uMist; float thick(float d){ return pow(max(0.,(1.-d-uMist.y)/max(1.-uMist.y,.05)),1.3)*uMist.x*3.; }
@@ -62,7 +80,7 @@ const THICK = `uniform vec3 uMist; float thick(float d){ return pow(max(0.,(1.-d
  * in alpha how thick it is compared to THICK. Neighbours take their steps in different places, and HAZE joins them.
  * uLamp: place, depth, size. uHow: how strong, whether it is the sky, whether its color is the photo's own.
  */
-export const FOG = HEAD + THICK + `uniform sampler2D uMip,uDepth; uniform vec4 uLamp[10]; uniform vec3 uTone[10]; uniform vec3 uHow[10]; uniform int uLamps,uSteps,uShadow; uniform float uAspect,uTall;
+export const FOG = HEAD + THICK + AIMED(10) + `uniform sampler2D uMip,uDepth; uniform vec4 uLamp[10]; uniform vec3 uTone[10]; uniform vec3 uHow[10]; uniform int uLamps,uSteps,uShadow; uniform float uAspect,uTall;
 const float B=.04; float hash(vec3 p){ p=fract(p*.1031); p+=dot(p,p.zyx+31.32); return fract((p.x+p.y)*p.z); }
 float noise(vec3 p){ vec3 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); vec2 e=vec2(0,1);
  return mix(mix(mix(hash(i),hash(i+e.yxx),f.x),mix(hash(i+e.xyx),hash(i+e.yyx),f.x),f.y),mix(mix(hash(i+e.xxy),hash(i+e.yxy),f.x),mix(hash(i+e.xyy),hash(i+1.),f.x),f.y),f.z); }
@@ -77,7 +95,7 @@ void main(){ float d=texture(uDepth,uv).r,most=1.-uMist.y; vec2 one=vec2(uAspect
   float left=through*exp(-part),w=through-left; through=left; if(w<.0015) continue; vec3 lit=vec3(0);
   for(int i=0;i<uLamps;i++){ vec4 lamp=uLamp[i]; float sky=uHow[i].y,at=lamp.z+B; vec2 gap=(lamp.xy-uv)*one; float across=length(gap),fall;
    if(sky>.5) fall=.75*exp(-across*3.4)+.3*exp(-across*1.1);
-   else { vec3 way=vec3((lamp.xy-.5)*one,1)/at-vec3(X,1)/(here+B); float x=max(0.,length(way)*at-lamp.w*.5); fall=exp(-x*uMist.x*1.2)*(1.1/(1.+150.*x*x)+.11/(1.+10.*x*x)); }
+   else { vec3 way=vec3((lamp.xy-.5)*one,1)/at-vec3(X,1)/(here+B); float x=max(0.,length(way)*at-lamp.w*.5); fall=exp(-x*uMist.x*1.2)*(1.1/(1.+150.*x*x)+.11/(1.+10.*x*x))*beam(uAim[i],normalize(-way)); }
    fall*=uHow[i].x; if(fall<.004) continue;
    // One over the distance is linear across the picture, so the way to the light is a straight line in the depth map too.
    float free=1.,wide=.012+lamp.w*.05; for(int k=0;k<uShadow;k++){ float r=(float(k)+fract(turn*7.+float(s)*.618))/float(uShadow); r*=mix(1.,r,.35); vec2 p=mix(uv,lamp.xy,r); float over=textureLod(uDepth,p,0.).r-mix(here,lamp.z,r);
@@ -106,8 +124,9 @@ export const SLOPES = HEAD + `uniform sampler2D uDepth; uniform float uAspect; f
 /** The slope from the side that belongs to the same thing: across an outline the difference is large. */
 float slope(float back,float here,float on,float s){ float f=on-here,b=here-back,e=s*s*.25,wf=1./(e+f*f),wb=1./(e+b*b); wf*=wf; wb*=wb; return (f*wf+b*wb)/(wf+wb)/s; }
 void main(){ float D=near(uv),bend=0.; vec2 g=vec2(0),h=vec2(.0075/uAspect,0),v=vec2(0,.0075);
- for(int i=1;i<=3;i++){ float k=float(i),s=.0075*k; g+=vec2(slope(near(uv-h*k),D,near(uv+h*k),s),slope(near(uv-v*k),D,near(uv+v*k),s))/3.; }
- for(int i=0;i<16;i++){ float a=float(i)*.3927; vec2 q=vec2(cos(a)/uAspect,sin(a))*(i%2==0?.018:.01); bend=max(bend,abs(near(uv+q)+near(uv-q)-2.*D)); }
+ for(int i=1;i<=3;i++){ float k=float(i),s=.0075*k; vec4 e=vec4(near(uv-h*k),near(uv+h*k),near(uv-v*k),near(uv+v*k)); // past the edge of the photo it goes on as it was
+  if(uv.x<h.x*k) e.x=2.*D-e.y; if(uv.x>1.-h.x*k) e.y=2.*D-e.x; if(uv.y<v.y*k) e.z=2.*D-e.w; if(uv.y>1.-v.y*k) e.w=2.*D-e.z; g+=vec2(slope(e.x,D,e.y,s),slope(e.z,D,e.w,s))/3.; }
+ for(int i=0;i<16;i++){ float a=float(i)*.3927; vec2 q=vec2(cos(a)/uAspect,sin(a))*(i%2==0?.018:.01); if(all(lessThan(abs(uv-.5)+abs(q),vec2(.5)))) bend=max(bend,abs(near(uv+q)+near(uv-q)-2.*D)); }
  o=vec4(g,1.-smoothstep(.015+.03*D,.03+.08*D,bend),1); }`;
 /** Those slopes with the unsure ones taken from the same thing further in, and in blue how bright that thing is around here. */
 export const SHAPE = HEAD + `uniform sampler2D uSlopes,uDepth,uMip; uniform float uAspect,uTall;
@@ -141,12 +160,12 @@ Point point(vec2 p){ Point a; a.how=textureLod(uSurface,p,0.).rg; float D=near(p
  * The light of the lamps where it lands. From each point a ray goes to the lamp through the depth map, and what stands
  * in between casts a shadow, softer the larger the lamp and the further away the thing that casts it.
  */
-export const REFLECT = HEAD + WORLD + `uniform vec4 uLamp[6]; uniform vec3 uTone[6]; uniform vec2 uHow[6]; uniform int uLamps;
-void main(){ vec3 add=vec3(0); float shown=0.,whole=0.; ivec2 cell=ivec2(gl_FragCoord.xy)&3; float turn=(float((cell.x*5+cell.y*7+cell.x*cell.y*3)&15)+.5)/16.; Point a=point(uv); if(a.how.r+a.how.g>.01){ vec3 V=normalize(-a.P);
+export const REFLECT = HEAD + WORLD + AIMED(6) + `uniform vec4 uLamp[6]; uniform vec3 uTone[6]; /** Reflections, how wet, light on things. */ uniform vec3 uHow[6]; uniform int uLamps;
+void main(){ vec3 add=vec3(0); float shown=0.,whole=0.; ivec2 cell=ivec2(gl_FragCoord.xy)&3; float turn=(float((cell.x*5+cell.y*7+cell.x*cell.y*3)&15)+.5)/16.; Point a=point(uv); if(a.how.r+a.how.g>.01||near(uv)>B+.02){ vec3 V=normalize(-a.P);
   float l=dot(mix(texture(uImage,uv).rgb,textureLod(uMip,uv,1.5).rgb,.4),L),grain=clamp((l+.06)/(a.around+.06),.78,2.6);
   for(int i=0;i<uLamps;i++){ vec4 lamp=uLamp[i]; float at=lamp.z+B,wet=uHow[i].y,shine=wet<.5?a.how.r*mix(1.,wet*2.,a.how.g):mix(a.how.r,min(.98,a.how.r*2.4+.08),(wet-.5)*2.*a.how.g);
    vec3 S=vec3(pic(lamp.xy),1)/at; float high=dot(a.N,S-a.P)*at; if(a.lies>.5&&high<.07) S+=a.N*(.07-high)/at; // it never lies in the ground
-   vec3 to=S-a.P; float far=length(to); to/=far; float nl=dot(a.N,to); if(nl<=0.) continue;
+   vec3 to=S-a.P; float far=length(to); to/=far; float nl=dot(a.N,to),on=beam(uAim[i],-to); if(nl<=0.||on<.002) continue;
    // Eight rays to different parts of the lamp. Neighbours take different ones, and BOUNCE puts them together.
    vec3 side=normalize(abs(to.y)<.9?cross(to,vec3(0,1,0)):cross(to,vec3(1,0,0))),up=cross(side,to),from=a.P+a.N*.05/(1./a.P.z); float seen=0.,wide=lamp.w*.9/at;
    for(int n=0;n<8;n++){ float w=(float(n)+turn)*2.39996+turn*6.2832; vec3 T=S+(side*cos(w)+up*sin(w))*sqrt((float(n)+turn)/8.)*wide; float free=1.;
@@ -154,16 +173,46 @@ void main(){ vec3 add=vec3(0); float shown=0.,whole=0.; ivec2 cell=ivec2(gl_Frag
     seen+=free/8.; }
    vec3 H=normalize(to+V); float nh=max(dot(a.N,H),0.),nv=max(dot(a.N,V),.04),r=mix(.6,.13,shine)+lamp.w*.12,r2=r*r*r*r,q=nh*nh*(r2-1.)+1.;
    float spec=r2/(3.1416*q*q)*(.04+.96*pow(1.-max(dot(H,V),0.),5.))*nl/(4.*max(nl*nv,.03)); spec=min(spec,3.)*shine*shine*pow(grain,1.+shine)*mix(.5,1.,a.how.g);
-   float x=far*at,fall=1./(1.+.7*x+.12*x*x); vec3 more=uTone[i]*uHow[i].x*(spec*9./(1.+x*.8)+a.own*nl*fall*.5*(1.-.6*shine)); float much=dot(more,L); add+=more; shown+=much*seen; whole+=much; } }
+   float x=far*at,fall=1./(1.+.7*x+.12*x*x); vec3 more=uTone[i]*on*(uHow[i].x*(spec*9./(1.+x*.8)+a.own*nl*fall*.22*(1.-.6*shine))+uHow[i].z*a.own*nl/(.16+4.*x*x)*.34); float much=dot(more,L); add+=more; shown+=much*seen; whole+=much; } }
  // The light without its shadow, and beside it how much of it gets here.
  o=vec4(min(add,24.),whole>0.?shown/whole:1.); }`;
+/**
+ * The same light, traced: every drawing adds one more path for each point, and the mean of them gets ever closer to
+ * how light goes. A path starts at a point, looks at a random part of each lamp, and goes on from what it hits, twice.
+ */
+export const PATHS = HEAD + WORLD + AIMED(6) + `uniform sampler2D uPast; uniform vec4 uLamp[6]; uniform vec3 uTone[6],uHow[6]; uniform int uLamps,uTurn; uint seed;
+float rnd(){ seed=seed*747796405u+2891336453u; uint w=((seed>>((seed>>28u)+4u))^seed)*277803737u; return float((w>>22u)^w)/4294967296.; }
+vec2 at(vec3 q){ return q.xy/q.z/vec2(uAspect,1)+.5; }
+bool inside(vec2 p){ return p.x>=0.&&p.y>=0.&&p.x<=1.&&p.y<=1.; }
+/** Whether something stands between two places. */
+float clearway(vec3 from,vec3 to){ float free=1.,j=rnd(); for(int k=0;k<36;k++){ float t=(float(k)+j)/36.; t=.01+.97*t*t*(1.6-.6*t); vec3 q=mix(from,to,t); if(q.z<.5) break; vec2 p=at(q); if(!inside(p)) break; float over=near(p)-1.02/q.z; free=min(free,1.-smoothstep(.02,.045,over)*(1.-smoothstep(.35,.55,over))); if(free<.01) break; } return free; }
+/** What the lamps give a point, seen from V. */
+vec3 lampsAt(Point a,vec3 V,float grain,bool shiny){ vec3 sum=vec3(0);
+ for(int i=0;i<uLamps;i++){ vec4 lamp=uLamp[i]; float d=lamp.z+B,wet=uHow[i].y,shine=wet<.5?a.how.r*mix(1.,wet*2.,a.how.g):mix(a.how.r,min(.98,a.how.r*2.4+.08),(wet-.5)*2.*a.how.g); vec3 S=vec3(pic(lamp.xy),1)/d; float high=dot(a.N,S-a.P)*d; if(a.lies>.5&&high<.07) S+=a.N*(.07-high)/d;
+  float z=1.-2.*rnd(),w=6.2832*rnd(); vec3 T=S+vec3(sqrt(1.-z*z)*vec2(cos(w),sin(w)),z)*lamp.w*.8/d; if(T.z<.5) T=S; vec3 mid=normalize(S-a.P),to=normalize(T-a.P); float far=length(S-a.P),nl=dot(a.N,to),on=beam(uAim[i],-mid); if(nl<=0.||on<.002) continue;
+  float x=far*d,fall=1./(1.+.7*x+.12*x*x),spec=0.; if(shiny&&shine>0.){ vec3 H=normalize(to+V); float nh=max(dot(a.N,H),0.),nv=max(dot(a.N,V),.04),r=mix(.6,.1,shine),r2=r*r*r*r,q=nh*nh*(r2-1.)+1.; spec=min(r2/(3.1416*q*q)*(.04+.96*pow(1.-max(dot(H,V),0.),5.))/(4.*max(nv,.03)),6.)*shine*shine*pow(grain,1.+shine)*mix(.5,1.,a.how.g); }
+  vec3 more=uTone[i]*on*(uHow[i].x*(spec*9./(1.+x*.8)+a.own*nl*fall*.22*(1.-.6*shine))+uHow[i].z*a.own*nl/(.16+4.*x*x)*.34); if(dot(more,L)>.0004) sum+=more*clearway(a.P+a.N*.05*a.P.z,T); }
+ return sum; }
+/** Where a way leads in the depth map. */
+bool strike(vec3 from,vec3 way,out vec2 p){ float far=from.z*1.6,was=0.,j=rnd(); for(int k=0;k<40;k++){ float t=(float(k)+j)/40.; t=t*t*far+.004*from.z; vec3 q=from+way*t; if(q.z<.6) return false; p=at(q); if(!inside(p)) return false; float over=near(p)-1.01/q.z; if(over>0.&&over<.12){ float a=was,b=t; for(int n=0;n<5;n++){ float m=(a+b)*.5; vec3 e=from+way*m; if(near(at(e))>1.01/e.z) b=m; else a=m; } p=at(from+way*b); return true; } was=t; } return false; }
+void main(){ vec4 past=texelFetch(uPast,ivec2(gl_FragCoord.xy),0); if(uTurn==0) past=vec4(0); seed=uint(gl_FragCoord.x)*1973u+uint(gl_FragCoord.y)*9277u+uint(uTurn)*26699u+1u; rnd(); rnd();
+ Point a=point(uv); vec3 sum=vec3(0); if(a.how.r+a.how.g>.01||near(uv)>B+.02){ vec3 V=normalize(-a.P); float l=dot(mix(texture(uImage,uv).rgb,textureLod(uMip,uv,1.5).rgb,.4),L),grain=clamp((l+.06)/(a.around+.06),.78,2.6);
+  sum=lampsAt(a,V,grain,true); vec3 left=vec3(1);
+  for(int n=0;n<2;n++){ float mirror=a.how.r*a.how.r*mix(.35,1.,a.how.g),chance=clamp(mirror,.1,.7); vec3 way; float z=1.-2.*rnd(),w=6.2832*rnd(); vec3 ball=vec3(sqrt(1.-z*z)*vec2(cos(w),sin(w)),z);
+   if(rnd()<chance&&mirror>.02){ way=normalize(reflect(-V,a.N)+ball*mix(.45,.04,a.how.r)); left*=mirror*(.25+.75*pow(1.-max(dot(a.N,V),0.),3.))/chance*pow(grain,.6); } else { way=normalize(a.N+ball*.999); left*=a.own*.85/(mirror>.02?1.-chance:1.); }
+   if(dot(way,a.N)<=.01) break; vec2 p; if(!strike(a.P+a.N*.02*a.P.z,way,p)) break; Point b=point(p); if(dot(b.N,-way)<=.02) break; V=-way; a=b; sum+=min(left*lampsAt(a,V,1.,false),6.); if(max(left.r,max(left.g,left.b))<.03) break; } }
+ o=past+vec4(min(sum,24.),1); }`;
+/** The mean of those paths on the photo. While they are few, neighbours on the same thing help out. */
+export const GATHER = HEAD + `uniform sampler2D uImage,uDepth,uSum; void main(){ vec3 c=dec(texture(uImage,uv).rgb); vec4 own=texture(uSum,uv); float n=max(own.a,1.),d=texture(uDepth,uv).r,reach=n<24.?2.:1.,part=clamp(24./n,.06,1.); vec2 px=1./vec2(textureSize(uSum,0)); vec3 near=vec3(0); float all=0.;
+ for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){ vec2 p=uv+vec2(x,y)*px*reach; float w=exp(-float(x*x+y*y)*.22)*exp(-abs(textureLod(uDepth,p,0.).r-d)*70.)+1e-5; vec4 e=textureLod(uSum,p,0.); vec3 v=e.rgb/max(e.a,1.); near+=v/(1.+dot(v,vec3(.33)))*w; all+=w; }
+ near/=all; near/=max(1.-dot(near,vec3(.33)),.05); vec3 add=mix(own.rgb/n,near,part); c=1.-(1.-min(c,1.))*exp(-add); o=vec4(enc(c),1); }`;
 export const SPREAD = HEAD + `uniform sampler2D uImage; void main(){ vec4 c=textureLod(uImage,uv,0.); o=vec4(c.rgb*c.a,1); }`;
 /** That light once more, thrown on by what it landed on: a lit wall gives some of its color to what stands beside it. */
 export const BOUNCE = HEAD + WORLD + `uniform sampler2D uLight,uSpread;
 void main(){ vec3 c=dec(texture(uImage,uv).rgb),add=vec3(0); Point a=point(uv);
  vec2 px=1./vec2(textureSize(uLight,0)); float seen=0.,sum0=0.,d=near(uv); for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){ vec2 p=uv+vec2(x,y)*px; float w=(x==-2||x==2?.5:1.)*(y==-2||y==2?.5:1.)*(1.-smoothstep(.01,.04,abs(near(p)-d))); seen+=textureLod(uLight,p,0.).a*w; sum0+=w; }
  add=texture(uLight,uv).rgb*seen/max(sum0,.001);
- if(a.how.r+a.how.g>.01){ vec3 sum=vec3(0); for(int i=0;i<20;i++){ float t=(float(i)+.5)/20.,w=float(i)*2.39996; vec2 p=uv+vec2(cos(w)/uAspect,sin(w))*(.02+.3*t); if(p.x<0.||p.y<0.||p.x>1.||p.y>1.) continue;
+ if(a.how.r+a.how.g>.01||d>B+.02){ vec3 sum=vec3(0); for(int i=0;i<20;i++){ float t=(float(i)+.5)/20.,w=float(i)*2.39996; vec2 p=uv+vec2(cos(w)/uAspect,sin(w))*(.02+.3*t); if(p.x<0.||p.y<0.||p.x>1.||p.y>1.) continue;
    vec3 lit=textureLod(uSpread,p,log2(uTall*.03)).rgb; if(dot(lit,L)<.002) continue; Point b=point(p); vec3 to=b.P-a.P; float far=length(to); to/=max(far,1e-4); float s=far/length(a.P);
    sum+=min(lit,3.)*max(dot(a.N,to),0.)*max(dot(b.N,-to),0.)*t/(.06+s*s*3.); }
   add+=sum/20.*a.own*.5; }
@@ -174,9 +223,7 @@ void main(){ vec3 c=dec(texture(uImage,uv).rgb),add=vec3(0); Point a=point(uv);
 export const BRIGHT = HEAD + `uniform sampler2D uImage,uDepth; uniform float uFrom; uniform bool uDeep;
 void main(){ vec3 c=textureLod(uImage,uv,0.).rgb; float l=max(dot(c,L),max(c.r,max(c.g,c.b))*.85); float open=smoothstep(.35,.85,dot(c,L)); if(uDeep) open=max(open*.6,1.-smoothstep(.06,.3,texture(uDepth,uv).r)); o=vec4(dec(c)*smoothstep(uFrom,min(uFrom+.3,1.),l),open); }`;
 
-export const GLOW = HEAD + DISK + `uniform sampler2D uImage,uMip,uBright,uDepth; uniform vec3 uBloom; uniform vec2 uDream; uniform float uHalo; uniform vec4 uStars; uniform vec4 uLamp[6]; uniform vec3 uTone[6]; uniform vec2 uRays[6]; uniform int uLamps; uniform float uAspect,uTall; uniform bool uDeep; uniform float uAt[6];
-// How freely a light at this depth is seen here: what is closer covers it.
-float open(vec2 p,float at){ return at<0.?1.:1.-smoothstep(at-.025,at+.025,textureLod(uDepth,p,0.).r); }
+export const GLOW = HEAD + DISK + `uniform sampler2D uImage,uMip,uBright,uDepth; uniform vec3 uBloom; uniform vec2 uDream; uniform float uHalo; uniform vec4 uStars; uniform vec4 uLamp[6]; uniform vec3 uTone[6]; uniform vec2 uRays[6]; uniform int uLamps; uniform float uAspect,uTall; uniform bool uDeep; uniform sampler2D uAir;
 float lod(float r,float n){ return max(0.,log2(r*uTall/sqrt(n)*1.3)); }
 void main(){ vec3 e=texture(uImage,uv).rgb,add=vec3(0); vec2 one=vec2(1./uAspect,1);
  if(uDream.x>0.){ float r=mix(.006,.05,uDream.y); vec3 s=disk(uMip,uv,one*r,24.,lod(r,24.)); vec3 g=(1.-(1.-e)*(1.-e))*(1.-(1.-s)*(1.-s)); e=mix(e,g,uDream.x*.75); }
@@ -185,14 +232,11 @@ void main(){ vec3 e=texture(uImage,uv).rgb,add=vec3(0); vec2 one=vec2(1./uAspect
  if(uHalo>0.){ float r=.011; vec3 h=disk(uBright,uv,one*r,24.,lod(r,24.))+.6*disk(uBright,uv,one*r*2.6,24.,lod(r*2.6,24.)); float l=max(0.,dot(h,L)-.5*dot(textureLod(uBright,uv,0.).rgb,L)); add+=l*uHalo*vec3(1.25,.27,.06); }
  if(uStars.x>0.){ int n=int(uStars.z); float reach=mix(.05,.45,uStars.y); for(int k=0;k<n;k++){ float a=uStars.w+3.14159265*float(k)/float(n); vec2 dir=vec2(cos(a)/uAspect,sin(a))*reach; vec3 s=vec3(0); float m=0.;
    for(int i=-24;i<=24;i++){ float t=float(i)/24.,w=exp(-abs(t)*4.2); vec3 b=textureLod(uBright,uv+dir*t,max(0.,log2(reach*uTall/24.)-1.)).rgb; s+=b*b*w; m+=w; } add+=s/m*uStars.x*5.*mix(vec3(1),vec3(.75,.9,1.25),n==1?1.:.25); } }
- for(int k=0;k<uLamps;k++){ vec4 sun=uLamp[k]; vec2 to=(uv-sun.xy)*vec2(uAspect,1); float far=length(to),size=sun.w; vec3 tone=uTone[k];
-  float clear=uDeep?1.-smoothstep(.12,.45,texture(uDepth,uv).r)*.8:1.;
-  float at=uAt[k],seen=open(uv,at),wrap=1.;
-  if(at>=0.){ clear=seen; if(seen<1.){ // light creeps around the outline, and catches the edge that faces it
-    vec2 dir=(sun.xy-uv)/max(far,1e-4); float reach=min(far,.015+size*.3),e=0.,m=0.; for(int i=1;i<=8;i++){ float t=(float(i)-.5)/8.,w=1.-.85*t; e+=open(uv+dir*reach*t*t,at)*w; m+=w; } e/=m;
-    wrap=mix(.05+.5*e*e,1.,seen); float rim=0.; for(int i=1;i<=4;i++) rim+=open(uv+dir*min(far,.0028*float(i)),at)*.25; c*=1.+(1.-seen)*rim*rim*4.*max(sun.z,uRays[k].x*.6)*exp(-far/(size*2.+.08))*tone; } }
-  if(sun.z>0.){ float glow=exp(-far*far/(size*size*.35))*1.5*clear+(.55*exp(-far/(size*1.6))+.12*exp(-far/(size*5.)))*wrap; add+=glow*sun.z*mix(vec3(1),tone,.85); }
-  if(uRays[k].x>0.){ int N=uLamps>2?32:56; float reach=mix(.35,1.,uRays[k].y),s=0.,m=0.,j=hash(gl_FragCoord.xy)*.6; for(int i=0;i<N;i++){ float t=(float(i)+j)/float(N)*reach; vec2 p=mix(uv,sun.xy,t); float w=1.-.5*t/reach; float a=textureLod(uBright,p,1.5).a; if(at>=0.) a=max(a,.55)*open(p,at); s+=a*exp(-length((p-sun.xy)*vec2(uAspect,1))*3.2)*w; m+=w; }
-   s/=m; add+=pow(s,1.4)*uRays[k].x*2.2*exp(-far*mix(2.2,.7,uRays[k].y))*mix(.3,1.,seen)*tone; } }
+ if(uDeep){ vec2 px=1./vec2(textureSize(uAir,0)); vec3 a=vec3(0); float n=0.,d=texture(uDepth,uv).r; // the same depth only, so that outlines stay clean
+  for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){ vec2 p=uv+vec2(x,y)*px; float w=(x==-2||x==2?.5:1.)*(y==-2||y==2?.5:1.)*(exp(-abs(textureLod(uDepth,p,0.).r-d)*45.)+.002); a+=textureLod(uAir,p,0.).rgb*w; n+=w; } add+=a/n; }
+ else for(int k=0;k<uLamps;k++){ vec4 sun=uLamp[k]; float far=length((uv-sun.xy)*vec2(uAspect,1)),size=sun.w; vec3 tone=uTone[k];
+  if(sun.z>0.) add+=(exp(-far*far/(size*size*.35))*1.5+.55*exp(-far/(size*1.6))+.12*exp(-far/(size*5.)))*sun.z*mix(vec3(1),tone,.85);
+  if(uRays[k].x>0.){ int N=uLamps>2?32:56; float reach=mix(.35,1.,uRays[k].y),s=0.,m=0.,j=hash(gl_FragCoord.xy)*.6; for(int i=0;i<N;i++){ float t=(float(i)+j)/float(N)*reach; vec2 p=mix(uv,sun.xy,t); float w=1.-.5*t/reach; s+=textureLod(uBright,p,1.5).a*exp(-length((p-sun.xy)*vec2(uAspect,1))*3.2)*w; m+=w; }
+   s/=m; add+=pow(s,1.4)*uRays[k].x*2.2*exp(-far*mix(2.2,.7,uRays[k].y))*tone; } }
  // Light joins like on film: it never clips, and lifts the dark parts most.
  c=1.-(1.-min(c,1.))*exp(-add); o=vec4(enc(c),1); }`;

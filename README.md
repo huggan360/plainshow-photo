@@ -50,7 +50,9 @@ Download the archive for your system from [Releases](https://github.com/huggan36
 - **Arch and CachyOS:** install `qt6-webengine` and `qtkeychain-qt6`, extract the archive and run `sh ops/install-linux.sh` in it.
 - **Other Linux distributions:** build from source.
 
-AI masks, depth effects, denoise and scene recognition download their model the first time (15 to 180 MB each) and check it. The photos stay on the computer. The exact subject model needs about 7 GB of memory while it works; with less than 9 GB free, a lighter and less exact one is used.
+AI masks, depth effects, denoise and scene recognition download their model the first time (15 to 180 MB each, 670 MB for the exact depth model) and check it. The photos stay on the computer. The exact subject model needs about 7 GB of memory while it works; with less than 9 GB free, a lighter and less exact one is used. The exact depth model needs 5 GB in the same way.
+
+With an NVIDIA card the models run on it, and lights are path traced. On a Linux laptop with two graphics cards, start the program with `prime-run` to draw on the NVIDIA card. `PLAINSHOW_GPU=off` keeps the models on the processor.
 
 ### Build
 

@@ -145,6 +145,8 @@ int main(int argc, char **argv) {
   scheme.setSyntax(QWebEngineUrlScheme::Syntax::Host);
   scheme.setFlags(QWebEngineUrlScheme::SecureScheme | QWebEngineUrlScheme::CorsEnabled | QWebEngineUrlScheme::FetchApiAllowed);
   QWebEngineUrlScheme::registerScheme(scheme);
+  // Where there are two graphics cards, the photo is drawn by the fast one.
+  if (const auto flags = qgetenv("QTWEBENGINE_CHROMIUM_FLAGS"); !flags.contains("_performance_gpu")) qputenv("QTWEBENGINE_CHROMIUM_FLAGS", (flags + " --force_high_performance_gpu").trimmed());
   QApplication app(argc, argv);
   app.setOrganizationName("PlainShow");
   app.setApplicationName("PlainShow Photo");

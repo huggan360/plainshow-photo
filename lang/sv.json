@@ -668,5 +668,11 @@
  "The photo's color": "Fotots färg",
  "Its color, rounded": "Fotots färg, rundad",
  "Poster": "Affisch",
- "Black poster": "Svart affisch"
+ "Black poster": "Svart affisch",
+ "All around": "Åt alla håll",
+ "One way": "Åt ett håll",
+ "Beam width": "Ljuskäglans bredd",
+ "Drag to turn the light": "Dra för att rikta ljuset",
+ "Depth in colors": "Djup i färger",
+ "Measure the depth again": "Mät djupet igen"
 }

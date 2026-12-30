@@ -3,7 +3,7 @@ import type { MouseEvent, PointerEvent as Pointer, ReactNode } from 'react';
 import { exifOf, withExif } from '../core/exif.ts';
 import { isRaw } from '../core/raw.ts';
 import type { RawInfo } from '../core/raw.ts';
-import { aiParts, AUTO, blend, BOUND, CLEAN, COLORS, copy, covered, DEFAULTS, DEPTH_MAP, empty, forget, get, GROUPS, isAi, isEdited, lamps, look as wear, MAX_LAMPS, MADE, merge, paste, pendingAi, same, set, usesClean, usesDepth, withAi, withLamps } from '../core/recipe.ts';
+import { aiParts, AUTO, blend, BOUND, CLEAN, COLORS, copy, covered, DEFAULTS, DEPTH_MAP, empty, forget, get, GROUPS, isAi, isEdited, lamps, look as wear, MAX_LAMPS, MADE, merge, opens, paste, pendingAi, same, set, usesClean, usesDepth, withAi, withLamps } from '../core/recipe.ts';
 import { autoFocus, autoLight, behind, brightest, mood, stand } from '../core/auto.ts';
 import { mostly, SCENE_NAMES } from '../core/scene.ts';
 import type { Kinds } from '../core/scene.ts';
@@ -35,7 +35,7 @@ import type { Sign } from './cursors.ts';
 const AGED = ['retro.dust', 'retro.shift', 'retro.lines'];
 type Tool = 'edit' | 'presets' | 'fx' | 'frame' | 'crop' | 'heal' | 'mask';
 /** Something placed on the picture with a click or a drag. */
-type Spotting = 'sun' | 'focus' | 'effects' | 'blur';
+type Spotting = 'sun' | 'aim' | 'focus' | 'effects' | 'blur';
 type Job = { id: string; text: string; part: number; stop: () => void; /** A model works on the open photo: shown on it, and nothing can be changed meanwhile. */ model?: boolean };
 const VIGNETTE = ['effects.vignette', 'effects.midpoint', 'effects.feather', 'effects.shape', 'effects.center'];
 const uid = () => crypto.randomUUID().slice(0, 13);
@@ -217,12 +217,14 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     const fit = Math.min((box[0] - 48) / pw, (box[1] - 48) / ph), scale = Math.max(.01, fit * zoom), cw = pw * scale, ch = ph * scale;
     useEffect(() => {
         if (!ready || !renderer.current) return;
-        const frame = requestAnimationFrame(() => { try {
+        let again = 0; const frame = requestAnimationFrame(() => { try {
             const c = canvas.current!, dpr = Math.min(devicePixelRatio, pw / cw), w = Math.max(1, Math.round(cw * dpr)), h = Math.max(1, Math.round(ch * dpr));
             if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
-            renderer.current!.render(shown, { bitmaps: shapes, uncropped, overlay: red ? MARKED : before || tool !== 'mask' ? null : trying ? trial : overlay ? mask : null });
+            const how = { bitmaps: shapes, uncropped, overlay: red ? MARKED : before || tool !== 'mask' ? null : trying ? trial : overlay ? mask : null }; renderer.current!.render(shown, how);
+            // While nothing changes, the light gets traced ever more exactly.
+            const more = () => { again = requestAnimationFrame(() => { try { if (renderer.current?.refine(shown, how)) more(); c.dataset.paths = String(renderer.current?.traced ?? 0); } catch (e) { oops(e); } }); }; again = window.setTimeout(more, 250) * -1;
         } catch (e) { oops(e); } });
-        return () => cancelAnimationFrame(frame);
+        return () => { cancelAnimationFrame(frame); if (again < 0) clearTimeout(-again); else cancelAnimationFrame(again); };
     }, [ready, recipe, before, peek, tool, overlay, mask, placing, cw, ch, jobs, marked]);
     useEffect(() => { if (!ready) return; const wait = setTimeout(() => { try { setHistogram(renderer.current!.pixels(live.current, { max: 256, bitmaps: shapes })); } catch { /* the photo changed */ } }, 120); return () => clearTimeout(wait); }, [ready, recipe]);
 
@@ -319,6 +321,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     const at = (e: { clientX: number; clientY: number }): [number, number] => { const r = canvas.current!.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; };
     const source = (p: [number, number]) => toSource(uncropped ? set(live.current, { 'geometry.crop': [0, 0, 1, 1], 'retro.frame': 'none' }) : live.current, size[0], size[1], ...p);
     const setShape = (d: { id: string; part: string }, shape: Settings, done: boolean) => { const m = live.current.masks[d.id]; if (m) putMask({ ...m, parts: m.parts.map((p) => (p.id === d.part ? { ...p, shape } : p)) }, done); };
+    const closeAt = ([x, y]: number[]) => { const map = bitmaps.current.get(DEPTH_MAP); if (!map) return 50; const at = (n: number, size: number) => Math.min(size - 1, Math.max(0, Math.floor(n * size))); return Math.round(map.data[at(y, map.height) * map.width + at(x, map.width)] / 2.55); };
     const putLamp = (i: number, next: Partial<Lamp>, done = true) => put(withLamps(lamps(live.current).map((l, k) => (k === i ? { ...l, ...next } : l))), done), pickLamp = (i: number) => { lampNow.current = i; setLampAt(i); };
     const mark = (found: Omit<Bitmap, 'version'> | null) => { const n = found ? ++aim.current.n : 0; if (found) { bitmaps.current.set(MARKED, { ...found, version: 'marked ' + n }); let on = 0; for (let i = 0; i < found.data.length; i += 97) if (found.data[i] > 127) on++; markedShare.current = Math.round(9700 * on / found.data.length); } setMarked(n); };
     const aiming = ready && !!host.segment && placing?.kind === 'object';
@@ -336,6 +339,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
     const spot = (what: Spotting, p: [number, number], done: boolean) => {
         const s = source(p).map((n) => Math.round(Math.min(1.2, Math.max(-.2, n)) * 1000) / 1000);
         if (what === 'sun') putLamp(lampNow.current, { x: s[0], y: s[1] }, done);
+        else if (what === 'aim') putLamp(lampNow.current, { aim: [s[0], s[1], closeAt(s)] }, done); // at the thing that is there
         else if (what === 'focus') { const map = bitmaps.current.get(DEPTH_MAP); if (!map) return; const at = (n: number, size: number) => Math.min(size - 1, Math.max(0, Math.floor(n * size))); put({ 'fx.focus': Math.round(map.data[at(s[1], map.height) * map.width + at(s[0], map.width)] / 2.55) }, done); }
         else put({ [what + '.center']: inFrame(live.current, size[0], size[1], ...p).map((n) => Math.round(Math.min(1, Math.max(0, n)) * 1000) / 1000) }, done);
     };
@@ -531,7 +535,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
             step(.5, t('Developing')); big.load(source); let whole: Bitmap | null = null;
             // What is on screen was cleaned at the size it is edited in; the file deserves all of it.
             if (host.denoise && usesClean(live.current) && Math.max(source.width, source.height) > Math.max(...size) * 1.2) whole = { ...await search(host, big, 'clean', null, (v, text) => step(.2 + v * .55, text), new AbortController().signal), version: photo.version };
-            const px = big.pixels(live.current, { bitmaps: (part) => (whole && part.id === CLEAN ? whole : shapes(part)), max: longest || undefined }); step(.8, t('Saving'));
+            const px = big.pixels(live.current, { bitmaps: (part) => (whole && part.id === CLEAN ? whole : shapes(part)), max: longest || undefined, paths: 96 }); step(.8, t('Saving'));
             const c = new OffscreenCanvas(px.width, px.height); c.getContext('2d')!.putImageData(px, 0, 0); let file = await c.convertToBlob({ type: as.type, quality }); if (as.type === 'image/jpeg') file = new Blob([withExif(new Uint8Array(await file.arrayBuffer()), exifOf(bytes)) as BlobPart], { type: as.type });
             await host.save(photo, file, as); say(t('Saved {name}.', { name: as.name }));
             // The edits are part of the file now; drawing them again would apply them twice.
@@ -541,7 +545,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
 
     const viewer = async () => { try { await host.asViewer!(); say(t('Pictures now open here.')); } catch (e) { oops(e); } };
 
-    const sign: Sign | null = spotting ? ({ sun: 'light', focus: 'focus', effects: 'middle', blur: 'middle' } as const)[spotting] : placing ? (placing.kind in { object: 1, color: 1, linear: 1, radial: 1, brush: 1 } ? placing.kind as Sign : null) : tool === 'heal' ? 'heal' : tool === 'mask' && active?.parts.at(-1)?.kind === 'brush' ? 'brush' : null;
+    const sign: Sign | null = spotting ? ({ sun: 'light', aim: 'light', focus: 'focus', effects: 'middle', blur: 'middle' } as const)[spotting] : placing ? (placing.kind in { object: 1, color: 1, linear: 1, radial: 1, brush: 1 } ? placing.kind as Sign : null) : tool === 'heal' ? 'heal' : tool === 'mask' && active?.parts.at(-1)?.kind === 'brush' ? 'brush' : null;
 
     // ---- keyboard, as in Lightroom
     const keys = useRef<(e: KeyboardEvent) => void>(undefined);
@@ -623,7 +627,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
         const last = from ?? lights.at(-1), [x, y] = last ? [last.x > .6 ? last.x - .2 : last.x + .2, last.y] : brightest(bare0());
         put(withLamps([...lights, { glow: 45, size: 35, hue: 33, sat: 50, rays: 0, length: 60, scene: 0, deep: AUTO, ...(deep ? { reflect: 40 } : {}), ...from, x, y }])); pickLamp(lights.length);
     };
-    const B = (key: 'glow' | 'size' | 'rays' | 'length' | 'scene' | 'reflect' | 'wet' | 'hue' | 'sat', label: string, more: Partial<Parameters<typeof Slider>[0]> = {}) => <Slider key={key} label={t(label)} min={0} value={light![key] ?? 0} {...more} onChange={(v, done) => putLamp(lampHere, { [key]: v }, done)} />;
+    const B = (key: 'glow' | 'size' | 'rays' | 'length' | 'scene' | 'reflect' | 'wet' | 'hue' | 'sat' | 'beam', label: string, more: Partial<Parameters<typeof Slider>[0]> = {}) => <Slider key={key} label={t(label)} min={0} value={light![key] ?? 0} {...more} onChange={(v, done) => putLamp(lampHere, { [key]: v }, done)} />;
     const kindOf = (kind?: MaskKind) => MASKS.find((k) => k.kind === kind), copyMask = (m: Mask, invert: boolean) => {
         if (list.length >= MAX_MASKS) { say(t('A photo can have up to {n} masks.', { n: MAX_MASKS })); return; }
         const id = uid(), parts = m.parts.map((p) => { const next = { ...p, id: uid() }, found = bitmaps.current.get(p.id); if (found && isAi(p.kind) && photo) { bitmaps.current.set(next.id, found); void packMask(found).then((file) => host.saveMask(photo, next.id, file)).catch(oops); } return next; });
@@ -676,11 +680,14 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
                         <canvas ref={canvas} />
                         {split && ready && !before && !uncropped && <Compare turn={JSON.stringify([readyFor, unedited.settings, Math.round(Math.max(cw, ch) / 200)])} draw={() => renderer.current!.pixels(unedited, { max: Math.min(2600, Math.round(Math.max(cw, ch) * devicePixelRatio)) })} />}
                         {uncropped && <div className="pe-crop" style={{ left: `${crop[0] * 100}%`, top: `${crop[1] * 100}%`, width: `${crop[2] * 100}%`, height: `${crop[3] * 100}%` }}>{['move', 'nw', 'ne', 'sw', 'se', 'n', 's', 'w', 'e'].map((g) => <i key={g} className={`pe-crop__${g}`} onPointerDown={(e) => { e.stopPropagation(); e.currentTarget.parentElement!.parentElement!.setPointerCapture(e.pointerId); drag.current = { from: at(e), id: '', part: '', start: crop, grip: 'crop-' + g }; }} />)}</div>}
-                        {relief && <Mesh key={mesh} world={relief} width={cw} height={ch} chosen={lampHere} colors={() => renderer.current!.pixels(mesh === 'lights' ? shown : set(shown, { 'fx.focusBlur': 0, 'fx.mist': 0 }), { max: 160, bitmaps: shapes })} onChoose={pickLamp} onClose={() => setMesh('')}
+                        {relief && <Mesh key={mesh} world={relief} width={cw} height={ch} chosen={lampHere} colors={() => renderer.current!.pixels(mesh === 'lights' ? shown : set(shown, { 'fx.focusBlur': 0, 'fx.mist': 0 }), { max: 720, bitmaps: shapes })} onChoose={pickLamp} onClose={() => setMesh('')}
                             zone={zone()} onZone={(at, done) => put(mesh === 'mist' ? { 'fx.mistFrom': Math.round((1 - at) * 100) } : { 'fx.focus': Math.round(at * 100) }, done)}
-                            lights={mesh !== 'lights' ? [] : lights.map((l) => { const [x, y] = fromSource(shown, size[0], size[1], l.x, l.y); return { at: [(x - .5) * cw / ch, y - .5, standsAt(l)], color: lightColor(l), off: !!l.off }; })}
+                            lights={mesh !== 'lights' ? [] : lights.map((l) => { const [x, y] = fromSource(shown, size[0], size[1], l.x, l.y); const to = l.aim && fromSource(shown, size[0], size[1], l.aim[0], l.aim[1]); return { at: [(x - .5) * cw / ch, y - .5, standsAt(l)], color: lightColor(l), off: !!l.off, ...(to ? { aim: [(to[0] - .5) * cw / ch, to[1] - .5, l.aim![2] / 100] as [number, number, number], opens: opens(l) } : {}) }; })}
+                            onAgain={host.segment ? () => { bitmaps.current.delete(DEPTH_MAP); void measure(); } : undefined} onAim={([x, y, d], done) => { const [sx, sy] = source([x * ch / cw + .5, y + .5]); putLamp(lampHere, { aim: [sx, sy, Math.round(d * 200) / 2] }, done); }}
                             onLight={([x, y, d], deep, done) => { const [sx, sy] = source([x * ch / cw + .5, y + .5]); putLamp(lampHere, { x: Math.min(1, Math.max(0, sx)), y: Math.min(1, Math.max(0, sy)), ...(deep ? { deep: Math.round(d * 200) / 2 } : {}) }, done); }} />}
                         {ready && !before && tool === 'fx' && (!relief || mesh === 'lights') && lights.map((l, i) => { const [x, y] = fromSource(shown, size[0], size[1], l.x, l.y); return x > -.02 && x < 1.02 && y > -.02 && y < 1.02 && <button type="button" key={i} className={`pe-lamp${i === lampHere ? ' is-active' : ''}${l.off ? ' is-off' : ''}${covered(l) ? ' is-behind' : ''}`} aria-label={t('Drag the light')} title={t('Drag the light')} style={{ left: `${x * 100}%`, top: `${y * 100}%`, '--light': lightColor(l) } as never} onPointerDown={(e) => { if (e.button) return; e.stopPropagation(); pickLamp(i); e.currentTarget.parentElement!.setPointerCapture(e.pointerId); drag.current = { from: at(e), id: 'sun', part: '', start: [], grip: 'spot' }; }} />; })}
+                        {ready && !before && tool === 'fx' && (!relief || mesh === 'lights') && light?.aim && (() => { const a = fromSource(shown, size[0], size[1], light.x, light.y), b = fromSource(shown, size[0], size[1], light.aim[0], light.aim[1]), ax = a[0] * cw, ay = a[1] * ch, bx = b[0] * cw, by = b[1] * ch, long = Math.hypot(bx - ax, by - ay) || 1, wide = Math.min(long * Math.tan(Math.min(1.3, opens(light))), Math.max(cw, ch)), nx = -(by - ay) / long * wide, ny = (bx - ax) / long * wide;
+                            return <><svg className="pe-aim" width={cw} height={ch} style={{ '--light': lightColor(light) } as never}><path d={`M${bx + nx} ${by + ny}L${ax} ${ay}L${bx - nx} ${by - ny}`} /><line x1={ax} y1={ay} x2={bx} y2={by} /></svg><button type="button" className="pe-lamp pe-lamp--aim" aria-label={t('Drag to turn the light')} title={t('Drag to turn the light')} style={{ left: `${b[0] * 100}%`, top: `${b[1] * 100}%`, '--light': lightColor(light) } as never} onPointerDown={(e) => { if (e.button) return; e.stopPropagation(); e.currentTarget.parentElement!.setPointerCapture(e.pointerId); drag.current = { from: at(e), id: 'aim', part: '', start: [], grip: 'spot' }; }} /></>; })()}
                         {ready && !before && tool === 'mask' && active && !placing && <Shapes parts={active.parts} picture={picture} onShape={(part, shape, done) => {
                             if (part.kind !== 'object' || !done) { setShape({ id: active.id, part: part.id }, shape, done); return; }
                             // Another object is a new search, under a new name so undo finds the old one.
@@ -692,7 +699,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
                     {!photo && !error && <div className="pe-start"><i className="bx bx-images" /><h1>{t('Open a photo')}</h1>{host.open && <div className="pe-start__acts"><button type="button" className="ps-btn ps-btn--primary" onClick={() => void openMore()}><i className="bx bx-image-add" />{t('Open photos')}</button><button type="button" className="ps-btn" onClick={() => void openMore(true)}><i className="bx bx-folder-open" />{t('Open folder')}</button>{host.cloud && <button type="button" className="ps-btn" onClick={host.cloud}><i className="bx bx-cloud" />{t('Photos in Cloud')}</button>}</div>}</div>}
                     {only && photo && <div className="pe-look" onPointerDown={(e) => e.stopPropagation()}>{T('bx-chevron-left', 'Previous photo', () => near(-1), false, index < 1)}<span>{index + 1} / {photos.length}</span>{T('bx-chevron-right', 'Next photo', () => near(1), false, index >= photos.length - 1)}<span className="pe-sep" />{T('bx-zoom-out', 'Zoom out', () => zoomTo(zoom / 1.4), false, zoom <= 1)}{T('bx-zoom-in', 'Zoom in', () => zoomTo(zoom * 1.4))}<span className="pe-sep" />{T(full ? 'bx-exit-fullscreen' : 'bx-fullscreen', 'Full screen', fullScreen, full)}</div>}
                     {error && <div className="pe-error" role="alert"><i className="bx bx-error-circle" /><span>{error}</span><button type="button" className="pe-tool" aria-label={t('Close')} onClick={() => setError('')}><i className="bx bx-x" /></button></div>}
-                    {(() => { const hint = placing ? { linear: 'Drag across the photo', radial: 'Drag out from the middle', color: 'Click a color', object: 'Click the object' }[placing.kind as string] : spotting && { sun: 'Click where the light is', focus: 'Click what should be sharp', effects: 'Click the middle', blur: 'Click the middle' }[spotting]; return hint && !working && <div className="pe-hint">{t(hint)}</div>; })()}{before && <div className="pe-hint">{t('Before')}</div>}
+                    {(() => { const hint = placing ? { linear: 'Drag across the photo', radial: 'Drag out from the middle', color: 'Click a color', object: 'Click the object' }[placing.kind as string] : spotting && { sun: 'Click where the light is', aim: 'Click where the light is', focus: 'Click what should be sharp', effects: 'Click the middle', blur: 'Click the middle' }[spotting]; return hint && !working && <div className="pe-hint">{t(hint)}</div>; })()}{before && <div className="pe-hint">{t('Before')}</div>}
                     {working && <div className="pe-work" role="status" onPointerDown={(e) => e.stopPropagation()} onWheel={(e) => e.stopPropagation()}><div className="pe-work__card pe-job"><span className="ps-loader" /><strong>{working.text}</strong><progress value={working.part} max={1} /><footer><b>{Math.round(working.part * 100)}%</b><button type="button" className="ps-btn ps-btn--ghost ps-btn--sm" onClick={() => { working.stop(); setJobs((all) => all.filter((j) => j !== working)); }}>{t('Cancel')}</button></footer></div></div>}
                 </main>
                 </div>
@@ -722,6 +729,7 @@ export default function Editor({ host, start, album, opened = 0, viewer: look = 
                                 <button type="button" className="ps-btn ps-btn--sm" disabled={!ready} onClick={() => addLamp()}><i className="bx bx-plus" />{t('Add a light')}</button>
                                 {light && <><div className="pe-row">{place('sun', 'Place')}<button type="button" className="ps-btn ps-btn--sm" title={t('Put it where the photo is brightest')} onClick={() => { const [x, y] = brightest(bare0()); putLamp(lampHere, { x, y }); }}><i className="bx bx-search-alt" />{t('Find')}</button>{cube('lights')}</div>
                                     {depthMap && (() => { const own = Math.round(stand(depthMap, [light.x, light.y]) * 2) / 2; return <Slider label={t('Depth')} min={0} max={100} step={.5} base={own} value={!covered(light) ? 100 : light.deep! < 0 ? own : light.deep!} track="linear-gradient(90deg,#33465c,#8a8a86,#f3e3c0)" onChange={(v, done) => putLamp(lampHere, { deep: done && v === own ? AUTO : v }, done)} />; })()}
+                                    {depthMap && <div className="pe-tabs">{([['bx-sun', 'All around'], ['bxs-navigation', 'One way']] as const).map(([icon, name], one) => <button type="button" key={name} aria-pressed={!!light.aim === !!one} onClick={() => { const x = Math.min(.95, Math.max(.05, light.x + (light.x > .5 ? -.15 : .15))), y = Math.min(.95, light.y + .28); putLamp(lampHere, one ? { aim: light.aim ?? [x, y, closeAt([x, y])], rays: light.rays || 45 } : { aim: undefined }); }}><i className={`bx ${icon}`} />{t(name)}</button>)}</div>}{light.aim && B('beam', 'Beam width', { base: 35, value: light.beam ?? 35 })}
                                     {B('glow', 'Glow')}{B('size', 'Size')}{B('rays', 'Light rays')}{light.rays > 0 && B('length', 'Ray length')}{deep && <>{B('scene', 'Light on the scene')}{B('reflect', 'Reflections')}{(light.reflect ?? 0) > 0 && B('wet', 'Wet ground', { base: 50, value: light.wet ?? 50 })}</>}
                                     <hr /><div className="pe-swatches">{LIGHTS.map(([name, hue, sat]) => <button type="button" key={name} title={t(name)} aria-label={t(name)} aria-pressed={light.hue === hue && light.sat === sat} style={{ background: lightColor({ hue, sat }) }} onClick={() => putLamp(lampHere, { hue, sat })} />)}</div>
                                     {B('hue', 'Hue', { max: 360, track: WHEEL })}{B('sat', 'Color strength', { track: `linear-gradient(90deg,#fff,hsl(${light.hue} 100% 55%))` })}</>}</Section>

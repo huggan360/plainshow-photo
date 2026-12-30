@@ -1,9 +1,9 @@
-import { CLEAN, COLORS, covered, DEPTH_MAP, get, lamps, lampSize, MAX_LAMPS, strength, SURFACE } from './recipe.ts';
+import { CLEAN, COLORS, covered, DEPTH_MAP, get, lamps, lampSize, MAX_LAMPS, opens, strength, SURFACE } from './recipe.ts';
 import { frameOf, KINDS } from './frames.ts';
 import type { Shine } from './auto.ts';
 import type { Lamp, Mask, MaskPart, Recipe, Settings } from './recipe.ts';
 import { BLUR, CLEANED, DEVELOP, DRIFT, FINISH, INPUT, MASK, VERTEX, VIEW } from './shaders.ts';
-import { BOUNCE, BRIGHT, DEPTH, FOG, GLOW, HAZE, REFINE, REFLECT, SHAPE, SLOPES, SPREAD, SURFACES } from './fx.ts';
+import { AIR, BOUNCE, BRIGHT, DEPTH, FOG, GATHER, GLOW, HAZE, PATHS, REFINE, REFLECT, SHAPE, SLOPES, SPREAD, SURFACES } from './fx.ts';
 import { autoFocus, ground, lightsIn, stand } from './auto.ts';
 
 /** Local adjustments, in the order the shader reads them, with their slider range. */
@@ -104,6 +104,8 @@ export function curveTable(points: number[][], size = 1024): Float32Array {
     return out;
 }
 
+/** Enough light paths to look finished on the screen. */
+const PATHS_SHOWN = 256;
 /** Mist, from quick to fine: its longest side, steps through it, and steps from there to each light. */
 const FOG_LEVELS = [[420, 12, 10], [720, 18, 14], [1200, 32, 24]] as const;
 
@@ -121,7 +123,7 @@ export class Renderer {
 
     constructor(canvas: HTMLCanvasElement | OffscreenCanvas) {
         this.canvas = canvas;
-        const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false }) as WebGL2RenderingContext | null;
+        const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, powerPreference: 'high-performance' }) as WebGL2RenderingContext | null;
         if (!gl) throw new Error('This device has no WebGL 2.');
         if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) throw new Error('This graphics card cannot edit photos.');
         this.gl = gl;
@@ -178,7 +180,7 @@ export class Renderer {
     load(source: Source) {
         const gl = this.gl, { width, height } = source;
         if (Math.max(width, height) > this.maxSize) throw new Error('This photo is larger than the graphics card can hold.');
-        [this.source, this.wide, this.fine, this.developed, this.made, this.mip].forEach((t) => this.free(t)); this.made = this.mip = undefined; this.madeKey = this.mipKey = '';
+        [this.source, this.wide, this.fine, this.developed, this.made, this.mip].forEach((t) => this.free(t)); this.forget(); this.canTrace = undefined; this.made = this.mip = undefined; this.madeKey = this.mipKey = '';
         if (this.maskArray) gl.deleteTexture(this.maskArray.texture);
         this.shapes.forEach((s) => gl.deleteTexture(s.texture)); this.shapes.clear();
         this.dropClean(); this.maskArray = undefined; this.maskKeys = []; this.developKey = ''; this.developed = undefined;
@@ -305,6 +307,9 @@ export class Renderer {
         this.shapes.set(SURFACE, { texture: to.texture, version: bitmap.version }); return to.texture;
     }
 
+    /** How things reflect when nobody has looked: a little, and nothing lies flat. */
+    private plain() { const had = this.shapes.get('plain'); if (had) return had.texture; const gl = this.gl, texture = this.texture(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, 1, 1, 0, gl.RG, gl.UNSIGNED_BYTE, new Uint8Array([0, 0])); this.shapes.set('plain', { texture, version: '' }); return texture; }
+
     /** The slopes in the fine depth map; made once for a map. */
     private slopesOf(map: WebGLTexture, { width, height }: Target) {
         const id = DEPTH_MAP + ' slopes', old = this.shapes.get(id), version = `${this.shapes.get(DEPTH_MAP + ' fine')?.version} ${width}`; if (old?.version === version) return old.texture; if (old) this.gl.deleteTexture(old.texture);
@@ -363,15 +368,19 @@ export class Renderer {
     private effects(recipe: Recipe, bitmaps: Bitmaps, shown: number): Target {
         const gl = this.gl, base = this.developed!, v = (key: string) => (get(recipe, 'fx.' + key) as number) / 100, all = v('amount'), s = this.source!, aspect = s.width / s.height;
         const version = get(recipe, 'fx.depth') as string, found = version ? bitmaps({ id: DEPTH_MAP, kind: 'subject', mode: 'add', shape: {}, computedFor: version }) : null, depth = found?.version === version ? found : null;
-        const lights = lamps(recipe).filter((l) => !l.off).slice(0, MAX_LAMPS), scene = lights.filter((l) => l.scene > 0), shining = lights.filter((l) => l.glow > 0 || l.rays > 0);
+        const lights = lamps(recipe).filter((l) => !l.off).slice(0, MAX_LAMPS), shining = lights.filter((l) => l.glow > 0 || l.rays > 0);
         const place = (l: Lamp) => (depth && covered(l) ? (l.deep! < 0 ? stand(depth, [l.x, l.y]) : l.deep!) / 100 : -1);
-        const about = get(recipe, 'fx.surface') as string, felt = about && depth ? bitmaps({ id: SURFACE, kind: 'subject', mode: 'add', shape: {}, computedFor: about }) : null, surface = felt?.version === about ? felt : null, mirrored = surface ? lights.filter((l) => (l.reflect ?? 0) > 0) : [];
-        const near = !!depth && (v('focusBlur') > 0 || scene.length > 0), misty = !!depth && v('mist') > 0, glow = shining.length > 0 || ['bloom', 'halation', 'stars', 'dream'].some((k) => v(k) > 0);
+        const about = get(recipe, 'fx.surface') as string, felt = about && depth ? bitmaps({ id: SURFACE, kind: 'subject', mode: 'add', shape: {}, computedFor: about }) : null, surface = felt?.version === about ? felt : null, mirrored = depth ? lights.filter((l) => l.scene > 0 || (surface && (l.reflect ?? 0) > 0)) : [];
+        // Where a light stands in the depth map, and the way it points in the world.
+        const where = (l: Lamp) => { const at = place(l); return at >= 0 ? at : covered(l) || !depth ? 1 : l.deep === undefined ? 1 : l.deep / 100; };
+        const aimed = (l: Lamp) => { if (!l.aim) return [0, 0, 1, -2]; const real = (x: number, y: number, d: number) => [(x - .5) * aspect / (d + .04), (y - .5) / (d + .04), 1 / (d + .04)], a = real(l.x, l.y, where(l)), b = real(l.aim[0], l.aim[1], l.aim[2] / 100), w = b.map((q, i) => q - a[i]), long = Math.hypot(...w) || 1; return [...w.map((q) => q / long), Math.cos(opens(l))]; };
+        const near = !!depth && v('focusBlur') > 0, misty = !!depth && v('mist') > 0, glow = shining.length > 0 || ['bloom', 'halation', 'stars', 'dream'].some((k) => v(k) > 0);
         if (all <= 0 || (!near && !misty && !glow && !mirrored.length)) { this.free(this.made); this.made = undefined; this.madeKey = ''; return base; }
         // Half the size is four times as fast, and looks the same when no more than that is shown.
         const size = shown <= .5 ? .5 : 1, width = Math.round(s.width * size), height = Math.round(s.height * size);
-        const key = JSON.stringify([size, this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth, !!surface]);
+        const key = JSON.stringify([size, this.developKey, Object.entries(recipe.settings).filter(([k]) => k.startsWith('fx.') && !k.startsWith('fx.leak')), !!depth, !!surface, this.batch, this.paths?.n ?? 0]);
         if (key === this.madeKey && this.made) return this.made;
+        if (this.paths && (!mirrored.length || !this.traces)) this.forget();
         this.free(this.made); this.made = undefined;
         const map = depth ? this.depthOf(depth, surface) : s.texture; let from = base;
         const next = (draw: (to: Target) => void) => { const to = this.target(width, height, gl.RGB10_A2); draw(to); if (from !== base) this.free(from); from = to; };
@@ -379,14 +388,22 @@ export class Renderer {
             const small = this.smaller(from), p = this.use('depth', DEPTH), focus = get(recipe, 'fx.focus') as number;
             p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map);
             p.set({ uBlur: [v('focusBlur') * all, focus < 0 ? autoFocus(depth!) : focus / 100, v('focusRange')], uAspect: aspect, uTall: small.height });
-            p.int('uLamps', scene.length); p.list('uLamp', 3, scene.flatMap((l) => [l.x, l.y, strength(l.scene) * all])); p.list('uTone', 3, scene.flatMap(tone)); p.list('uAt', 1, scene.map(place));
             p.draw(to); this.free(small);
         });
+        // The paths belong to these lights in this photo. With other ones they start over.
+        const traced = !mirrored.length || !this.traces ? '' : JSON.stringify([width, height, this.developKey, mirrored, all, depth!.version, surface?.version, v('focusBlur') > 0 && [v('focusBlur'), get(recipe, 'fx.focus'), v('focusRange')]]), ready = !!traced && (this.batch > 0 || (this.paths?.key === traced && this.paths.n > 0));
+        if (this.live && this.paths && this.paths.key !== traced) this.forget();
         if (mirrored.length) next((to) => {
-            const small = this.smaller(from), lies = ground(depth!, surface!, aspect), lit = this.target(width, height), felt = this.surfaceOf(surface!, map), slopes = this.slopesOf(map, small), shape = this.target(small.width, small.height), f = this.use('shape', SHAPE);
+            const small = this.smaller(from), lies = surface && ground(depth!, surface, aspect), lit = this.target(width, height), felt = surface ? this.surfaceOf(surface, map) : this.plain(), slopes = this.slopesOf(map, small), shape = this.target(small.width, small.height), f = this.use('shape', SHAPE);
             f.bind(0, 'uSlopes', slopes); f.bind(1, 'uDepth', map); f.bind(2, 'uMip', small.texture); f.set({ uAspect: aspect, uTall: small.height }); f.draw(shape);
             const world = (name: string, code: string) => { const p = this.use(name, code); p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uDepth', map); p.bind(3, 'uSurface', felt); p.bind(6, 'uShape', shape.texture); p.set({ uAspect: aspect, uTall: small.height, uFlat: !!lies, uGround: lies ?? [0, 0, 1] }); return p; }, p = world('reflect', REFLECT);
-            p.int('uLamps', mirrored.length); p.list('uLamp', 4, mirrored.flatMap((l) => [l.x, l.y, (covered(l) && l.deep! >= 0 ? l.deep! : stand(depth!, [l.x, l.y])) / 100, lampSize(l.size)])); p.list('uTone', 3, mirrored.flatMap(tone)); p.list('uHow', 2, mirrored.flatMap((l) => [strength(l.reflect!) * all * 4, (l.wet ?? 50) / 100]));
+            const lamplight = (p: ReturnType<typeof world>) => { p.int('uLamps', mirrored.length); p.list('uLamp', 4, mirrored.flatMap((l) => [l.x, l.y, where(l), lampSize(l.size)])); p.list('uAim', 4, mirrored.flatMap(aimed)); p.list('uTone', 3, mirrored.flatMap(tone)); p.list('uHow', 3, mirrored.flatMap((l) => [surface ? strength(l.reflect ?? 0) * all * 4 : 0, (l.wet ?? 50) / 100, strength(l.scene) * all * 2])); };
+            if (ready) {
+                if (this.paths?.key !== traced) { this.forget(); this.paths = { key: traced, n: 0, sum: this.target(width, height, gl.RGBA32F), spare: this.target(width, height, gl.RGBA32F) }; }
+                const paths = this.paths!; for (let i = 0; i < this.batch; i++) { const t = world('paths', PATHS); t.bind(4, 'uPast', paths.sum.texture); t.int('uTurn', paths.n); lamplight(t); t.draw(paths.spare); [paths.sum, paths.spare] = [paths.spare, paths.sum]; paths.n++; }
+                const g = this.use('gather', GATHER); g.bind(0, 'uImage', from.texture); g.bind(1, 'uDepth', map); g.bind(2, 'uSum', paths.sum.texture); g.draw(to); this.free(lit); this.free(shape); this.free(small); return;
+            }
+            lamplight(p);
             p.draw(lit); const mean = this.mips(lit), copy = this.use('spread', SPREAD); copy.bind(0, 'uImage', lit.texture); copy.draw(mean); this.shrink(mean);
             const b = world('bounce', BOUNCE); b.bind(4, 'uLight', lit.texture); b.bind(5, 'uSpread', mean.texture); b.draw(to); this.free(mean); this.free(lit); this.free(shape); this.free(small);
         });
@@ -395,7 +412,7 @@ export class Renderer {
             const draw = (level: number) => {
                 const [long, steps, shadow] = FOG_LEVELS[level], k = Math.min(1, long / Math.max(width, height)), fog = this.target(Math.max(8, Math.round(width * k)), Math.max(8, Math.round(height * k))), p = this.use('fog', FOG);
                 p.bind(0, 'uMip', small.texture); p.bind(1, 'uDepth', map); p.set({ uMist: mist, uAspect: aspect, uTall: small.height }); p.int('uSteps', steps); p.int('uShadow', shadow); p.int('uLamps', added.length + own.length);
-                p.list('uLamp', 4, [...added.flatMap((l) => { const at = place(l); return [l.x, l.y, at < 0 ? stand(depth!, [l.x, l.y]) / 100 : at, lampSize(l.size)]; }), ...own.flatMap((l) => [l.x, l.y, l.deep, l.size])]);
+                p.list('uAim', 4, [...added.flatMap(aimed), ...own.flatMap(() => [0, 0, 1, -2])]); p.list('uLamp', 4, [...added.flatMap((l) => [l.x, l.y, where(l), lampSize(l.size)]), ...own.flatMap((l) => [l.x, l.y, l.deep, l.size])]);
                 p.list('uTone', 3, [...added.flatMap(tone), ...own.flatMap(() => [1, 1, 1])]); p.list('uHow', 3, [...added.flatMap((l) => [strength(Math.max(l.glow, l.rays, l.scene)) * 5, 0, 0]), ...own.flatMap((l) => [l.power * (l.sky ? 1.3 : 3), l.sky ? 1 : 0, 1])]);
                 p.draw(fog); return fog;
             };
@@ -407,18 +424,31 @@ export class Renderer {
         if (glow) next((to) => {
             const small = this.smaller(from), bright = this.mips(from), b = this.use('bright', BRIGHT);
             b.bind(0, 'uImage', small.texture); b.bind(1, 'uDepth', map); b.set({ uFrom: v('bloomFrom'), uDeep: !!depth }); b.draw(bright); this.shrink(bright);
-            const p = this.use('glow', GLOW); p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uBright', bright.texture); p.bind(3, 'uDepth', map);
+            let air: Target | null = null; if (depth && shining.length) { const k = Math.min(1, (size === 1 ? 1400 : 900) / Math.max(width, height)), a = this.use('air', AIR); air = this.target(Math.max(8, Math.round(width * k)), Math.max(8, Math.round(height * k)));
+                a.bind(0, 'uBright', bright.texture); a.bind(1, 'uDepth', map); a.set({ uAspect: aspect }); a.int('uSteps', size === 1 ? 24 : 14); a.int('uShadow', size === 1 ? 24 : 14); a.int('uLamps', shining.length); a.list('uLamp', 4, shining.flatMap((l) => [l.x, l.y, where(l), lampSize(l.size)])); a.list('uAim', 4, shining.flatMap(aimed)); a.list('uTone', 3, shining.flatMap(tone));
+                a.list('uHow', 3, shining.flatMap((l) => [strength(l.glow) * all, strength(l.rays) * all, l.length / 100])); a.draw(air); }
+            const p = this.use('glow', GLOW); p.bind(0, 'uImage', from.texture); p.bind(1, 'uMip', small.texture); p.bind(2, 'uBright', bright.texture); p.bind(3, 'uDepth', map); p.bind(4, 'uAir', (air ?? bright).texture);
             p.set({ uBloom: [v('bloom') * all, v('bloomSize'), v('bloomWarm')], uDream: [v('dream') * all, v('dreamSize')], uHalo: v('halation') * all, uStars: [v('stars') * all, v('starsLength'), get(recipe, 'fx.starsPoints') as number, v('starsAngle') * 100 * Math.PI / 180],
-                uAspect: aspect, uTall: small.height, uDeep: !!depth });
-            p.int('uLamps', shining.length); p.list('uLamp', 4, shining.flatMap((l) => [l.x, l.y, strength(l.glow) * all, lampSize(l.size)])); p.list('uTone', 3, shining.flatMap(tone)); p.list('uAt', 1, shining.map(place)); p.list('uRays', 2, shining.flatMap((l) => [strength(l.rays) * all, l.length / 100]));
-            p.draw(to); this.free(small); this.free(bright);
+                uAspect: aspect, uTall: small.height, uDeep: !!air });
+            p.int('uLamps', shining.length); p.list('uLamp', 4, shining.flatMap((l) => [l.x, l.y, strength(l.glow) * all, lampSize(l.size)])); p.list('uTone', 3, shining.flatMap(tone)); p.list('uRays', 2, shining.flatMap((l) => [strength(l.rays) * all, l.length / 100]));
+            p.draw(to); this.free(small); this.free(bright); if (air) this.free(air);
         });
         this.made = from; this.madeKey = key; return from;
     }
 
+    /** Whether the graphics card is one that light paths are traced on. */
+    get traces() { if (this.canTrace === undefined) { const gl = this.gl, info = gl.getExtension('WEBGL_debug_renderer_info'), name = info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) : ''; let wanted = ''; try { wanted = localStorage.getItem('photo.trace') ?? ''; } catch { /* not kept here */ } this.canTrace = wanted ? wanted === '1' : /nvidia|geforce|quadro/i.test(name) && !!gl.getExtension('EXT_color_buffer_float'); } return this.canTrace; }
+    private canTrace?: boolean; private batch = 0; private pace = 1; private last = 0; private live = false; /** How far the tracing has come. */ get traced() { return this.paths?.n ?? 0; } private paths?: { key: string; n: number; sum: Target; spare: Target };
+    private forget() { if (this.paths) { this.free(this.paths.sum); this.free(this.paths.spare); this.paths = undefined; } }
+    /** Draws again with some more light paths. False when there are enough, or nothing to trace. */
+    refine(recipe: Recipe, options: Parameters<Renderer['render']>[1] = {}): boolean {
+        if (!this.traces || !this.source || !lamps(recipe).some((l) => !l.off && (l.scene > 0 || (l.reflect ?? 0) > 0)) || (this.paths?.n ?? 0) >= PATHS_SHOWN) return false;
+        const now = performance.now(), took = now - this.last; this.last = now; this.pace = Math.min(8, Math.max(1, took < 24 ? this.pace * 2 : took > 60 ? this.pace / 2 : this.pace)); this.batch = Math.round(this.pace); try { this.render(recipe, options); } finally { this.batch = 0; } return !!this.paths && this.paths.n < PATHS_SHOWN;
+    }
+
     /** Draw to the canvas, at its own size. `uncropped` shows the whole frame, for the crop tool. */
     render(recipe: Recipe, options: { bitmaps?: Bitmaps; overlay?: string | null; uncropped?: boolean } = {}) {
-        this.finish(recipe, options, { frame: null, width: this.canvas.width, height: this.canvas.height });
+        this.live = true; try { this.finish(recipe, options, { frame: null, width: this.canvas.width, height: this.canvas.height }); } finally { this.live = false; }
     }
     private finish(recipe: Recipe, { bitmaps = () => null, overlay = null, uncropped = false }: { bitmaps?: Bitmaps; overlay?: string | null; uncropped?: boolean }, to: { frame: WebGLFramebuffer | null; width: number; height: number }) {
         if (!this.source) return;
@@ -438,11 +468,11 @@ export class Renderer {
         p.draw(to);
     }
     /** The finished picture's pixels, top row first: exports, previews and histograms. */
-    pixels(recipe: Recipe, options: { bitmaps?: Bitmaps; max?: number } = {}): ImageData {
+    pixels(recipe: Recipe, options: { bitmaps?: Bitmaps; max?: number; /** Light paths for each point, where they can be traced. */ paths?: number } = {}): ImageData {
         const [w, h] = outputSize(recipe, ...this.size), scale = Math.min(1, (options.max ?? Infinity) / Math.max(w, h));
         const gl = this.gl, to = this.target(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)), gl.RGBA8);
         try {
-            this.finish(recipe, options, to);
+            this.batch = this.traces ? options.paths ?? 0 : 0; try { this.finish(recipe, options, to); } finally { this.batch = 0; }
             const out = new ImageData(to.width, to.height);
             gl.readPixels(0, 0, to.width, to.height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(out.data.buffer));
             return out;

@@ -668,5 +668,11 @@
  "The photo's color": "Kleur van de foto",
  "Its color, rounded": "Kleur, afgerond",
  "Poster": "Poster",
- "Black poster": "Zwarte poster"
+ "Black poster": "Zwarte poster",
+ "All around": "Rondom",
+ "One way": "Eén kant op",
+ "Beam width": "Breedte van de bundel",
+ "Drag to turn the light": "Sleep om het licht te richten",
+ "Depth in colors": "Diepte in kleuren",
+ "Measure the depth again": "Diepte opnieuw meten"
 }

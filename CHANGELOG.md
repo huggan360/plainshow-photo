@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.9.0
+
+- **Light sources** are lit anew. Their light fills the air around them, passes in front of and behind things by depth, falls off with distance and lands on what is near, so it no longer stops at whatever stands closest to you.
+- **One way**: a light can shine in one direction. Drag the end of its line on the photo or in 3D to turn it, and set how wide the beam is.
+- **A much better depth model** for lights, mist, depth blur and the 3D view: hair, faces, branches and skies keep their shape. It downloads once (670 MB) and needs 5 GB of free memory; with less, the small one is used as before. A photo that already has a depth map keeps it until you press **Measure the depth again** in the 3D view.
+- **The 3D view** is a solid relief with the depth in colors from near to far, a scale that shows where each light is, height lines and a faint mesh. It can show the photo's own colors too. The glow is gone.
+- **NVIDIA cards**: the light is path traced. It bounces between surfaces and gets more exact for as long as the photo is left alone, and a saved photo gets 96 paths for each point. The AI models run on the card as well, with nothing but its usual driver.
+- The button for AI suggestions no longer glows.
+
 ## v0.8.0
 
 - **Mist** is a volume of its own now. It drifts in banks, lies thicker along the ground and stands between things at different distances.
